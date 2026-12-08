@@ -1,21 +1,30 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:geolocator/geolocator.dart';
 
 import '../engine/risk_engine.dart';
+import '../engine/roadguard_risk_engine.dart';
+import '../engine/temporal_risk_memory.dart';
 import '../models/context_vector.dart';
 import '../models/detected_object.dart';
+import '../models/hazard_record.dart';
 import '../models/risk_event.dart';
+import '../models/road_hazard.dart';
 import '../models/tracked_object.dart';
 import '../services/carla_demo_service.dart';
+import '../services/cloud_sync_service.dart';
 import '../services/gps_service.dart';
+import '../services/hazard_store.dart';
 import '../services/imu_service.dart';
 import '../services/risk_alert_service.dart';
+import '../services/road_hazard_detector_service.dart';
 import '../services/speed_limit_service.dart';
 import '../services/time_context_service.dart';
 import '../services/weather_service.dart';
 import 'object_tracker.dart';
+import 'road_hazard_tracker.dart';
 
 /// Visual approach already requires multiple timestamped tracker measurements.
 /// Confirmation therefore varies by event instead of stacking a one-second
@@ -25,9 +34,13 @@ abstract final class RiskConfirmationPolicy {
     switch (assessment.primaryReason) {
       case 'Close closing vehicle during hard braking in adverse conditions':
       case 'Rapid optical approach at close range':
+      case 'Vulnerable road user approaching':
         return const Duration(milliseconds: 150);
       case 'Closing vehicle in adverse conditions':
       case 'Tracked vehicle closing in':
+      case 'Temporal collision anticipation':
+      case 'Speed Breaker detected':
+      case 'Pothole detected':
         return const Duration(milliseconds: 250);
       case 'Tracked vehicle is closing in':
         return const Duration(milliseconds: 350);
@@ -38,20 +51,55 @@ abstract final class RiskConfirmationPolicy {
 }
 
 class RiskManager extends ChangeNotifier {
-  RiskManager(this._gpsService, this._weatherService, this._timeContextService, this._carlaDemoService) {
+  RiskManager(
+    this._gpsService,
+    this._weatherService,
+    this._timeContextService,
+    this._carlaDemoService, {
+    ImuService? imuService,
+    HazardStore? hazardStore,
+    CloudSyncService? cloudSyncService,
+    AdaptiveInferenceScheduler? scheduler,
+  })  : _imuService = imuService ?? ImuService(),
+        _hazardStore = hazardStore ?? HazardStore(),
+        _scheduler = scheduler ?? AdaptiveInferenceScheduler() {
+    _cloudSyncService = cloudSyncService ?? CloudSyncService(_hazardStore);
     _wasCarlaRunning = _carlaDemoService.isRunning;
     _carlaDemoService.addListener(_onCarlaServiceChanged);
+    _imuService.addListener(_onImuUpdated);
   }
 
   final GpsService _gpsService;
   final WeatherService _weatherService;
   final TimeContextService _timeContextService;
   final CarlaDemoService _carlaDemoService;
-  final ImuService _imuService = ImuService();
+  final ImuService _imuService;
+  final HazardStore _hazardStore;
+  late final CloudSyncService _cloudSyncService;
+  final AdaptiveInferenceScheduler _scheduler;
   final SpeedLimitService _speedLimitService = SpeedLimitService();
   final RiskAlertService _riskAlertService = RiskAlertService();
   final RiskEngine _riskEngine = RiskEngine();
   final ObjectTracker _tracker = ObjectTracker();
+  final TemporalRiskMemory _tempoMemory = TemporalRiskMemory();
+  final RoadHazardTracker _roadHazardTracker = RoadHazardTracker();
+  final RoadGuardRiskEngine _roadGuardEngine = RoadGuardRiskEngine();
+
+  ImuService get imuService => _imuService;
+  HazardStore get hazardStore => _hazardStore;
+  CloudSyncService get cloudSyncService => _cloudSyncService;
+  AdaptiveInferenceScheduler get inferenceScheduler => _scheduler;
+
+  EvaluationMode _evaluationMode = EvaluationMode.contextDrive2;
+  EvaluationMode get evaluationMode => _evaluationMode;
+  set evaluationMode(EvaluationMode mode) {
+    if (_evaluationMode == mode) return;
+    _evaluationMode = mode;
+    _tempoMemory.config = mode == EvaluationMode.paperBaselines
+        ? TempoRiskConfig.paperBaseline
+        : TempoRiskConfig.contextDrive2;
+    forceReevaluate();
+  }
 
   RiskAssessment _currentAssessment = const RiskAssessment(
     level: RiskLevel.low,
@@ -77,14 +125,49 @@ class RiskManager extends ChangeNotifier {
   );
   ContextVector get contextVector => _lastContextVector;
 
+  TemporalRiskAssessment _latestTempoRisk = TemporalRiskAssessment.empty;
+  TemporalRiskAssessment get latestTempoRisk => _latestTempoRisk;
+
+  RoadHazardAssessment _latestRoadAssessment = RoadHazardAssessment.clear;
+  RoadHazardAssessment get latestRoadAssessment => _latestRoadAssessment;
+
+  SensorAnalyticsSnapshot _latestSensorSnapshot = const SensorAnalyticsSnapshot();
+  SensorAnalyticsSnapshot get latestSensorSnapshot => _latestSensorSnapshot;
+
+  List<RoadHazardDetection> _latestRawRoadDetections = const [];
+  List<TrackedRoadHazard> _currentRoadTracks = const [];
+  List<TrackedRoadHazard> get currentRoadTracks => List.unmodifiable(_currentRoadTracks);
+
   final List<RiskEvent> _recentAlerts = [];
   List<RiskEvent> get recentAlerts => List.unmodifiable(_recentAlerts);
   bool _voiceAlertsEnabled = true;
   bool get voiceAlertsEnabled => _voiceAlertsEnabled;
 
-  // Debug-only overrides. `overrideIsErratic` is retained as a compatibility
-  // switch and maps to a simulated hard-braking event; physical IMU is never
-  // used to infer it until the phone mount is calibrated.
+  // Trip session state
+  final String _sessionId = 'trip_${DateTime.now().millisecondsSinceEpoch}';
+  final DateTime _sessionStartedAt = DateTime.now();
+  double _tripDistanceKm = 0.0;
+  double _safetyScoreSum = 0.0;
+  int _safetyScoreSamples = 0;
+  int _collisionWarningsCount = 0;
+  int _roadHazardsCount = 0;
+  int _impactEventsCount = 0;
+  ({double lat, double lon})? _lastDistanceCoord;
+  ({double lat, double lon})? _lastCoverageCoord;
+  bool _persistenceEnabled = true;
+
+  @visibleForTesting
+  set persistenceEnabled(bool enabled) => _persistenceEnabled = enabled;
+
+  String get currentSessionId => _sessionId;
+  double get tripDistanceKm => _tripDistanceKm;
+  int get roadHazardsLoggedCount => _roadHazardsCount;
+  int get impactEventsCount => _impactEventsCount;
+  String get currentSessionSource => _carlaDemoService.isCarlaActive
+      ? (_carlaDemoService.latestTelemetry?.sessionSource ?? 'carla')
+      : 'physical';
+
+  // Debug-only overrides
   double? overrideSpeed;
   bool? overrideIsRaining;
   bool? overrideIsNight;
@@ -104,11 +187,14 @@ class RiskManager extends ChangeNotifier {
   }
 
   double? _currentSpeed;
+  double? _carlaPreviousSpeed;
+  double _carlaSpeedVariationKmh = 0.0;
   DateTime? _lastSpeedTimestamp;
   SpeedReading? _latestSpeedReading;
   int _invalidSpeedReadings = 0;
   WeatherCondition? _weather;
   WeatherCondition? get liveWeather => _weather ?? _weatherService.currentWeather;
+  int? get liveOsmSpeedLimit => _speedLimitService.currentSpeedLimit;
   Position? _latestPosition;
   Position? get latestPosition => _latestPosition;
 
@@ -123,21 +209,28 @@ class RiskManager extends ChangeNotifier {
     _weather = weather;
     notifyListeners();
   }
+
   List<TrackedObject> _currentTracks = [];
   DateTime? _lastVisualObservationAt;
+  DateTime? _lastRoadObservationAt;
   int? _lastVisualSourceFrame;
   int? _lastVisualSequence;
   double? _lastVisualSimulationTime;
   Duration? _lastVisualFrameAge;
   DateTime? _lastRiskEvaluationAt;
   int _lastRiskEvaluationDurationMs = 0;
+  int _endToEndLatencyMs = 0;
+  bool _lastBumpTriggeredCorroboration = false;
+
   Duration? get lastVisualFrameAge => _lastVisualFrameAge;
   int? get lastVisualSourceFrame => _lastVisualSourceFrame;
   int? get lastVisualSequence => _lastVisualSequence;
   double? get lastVisualSimulationTime => _lastVisualSimulationTime;
   DateTime? get lastRiskEvaluationAt => _lastRiskEvaluationAt;
   int get lastRiskEvaluationDurationMs => _lastRiskEvaluationDurationMs;
+  int get endToEndLatencyMs => _endToEndLatencyMs;
   List<TrackedObject> get currentTracks => List.unmodifiable(_currentTracks);
+
   StreamSubscription<Position>? _positionSubscription;
   Timer? _evaluationTimer;
   bool _isStarted = false;
@@ -152,9 +245,6 @@ class RiskManager extends ChangeNotifier {
   DateTime? _pendingSince;
   DateTime? _cooldownUntil;
 
-  /// Diagnostic-only state. This is intentionally separate from the displayed
-  /// assessment: a candidate is not shown as an accepted warning until its
-  /// event-specific confirmation interval has completed.
   RiskLevel? get pendingLevel => _pendingLevel;
   String? get pendingReason => _pendingReason;
   bool get isPendingConfirmation =>
@@ -172,7 +262,8 @@ class RiskManager extends ChangeNotifier {
       recommendation: '',
       primaryReason: _pendingReason!,
     );
-    final remaining = RiskConfirmationPolicy.delayFor(candidate) - DateTime.now().difference(_pendingSince!);
+    final remaining =
+        RiskConfirmationPolicy.delayFor(candidate) - DateTime.now().difference(_pendingSince!);
     return remaining.isNegative ? Duration.zero : remaining;
   }
 
@@ -184,16 +275,39 @@ class RiskManager extends ChangeNotifier {
     _pendingReason = null;
     _pendingSince = null;
     _cooldownUntil = null;
+    _carlaPreviousSpeed = null;
+    _carlaSpeedVariationKmh = 0.0;
     _resetMotion();
     _tracker.reset();
+    _tempoMemory.reset();
+    _roadHazardTracker.reset();
     _currentTracks = [];
+    _currentRoadTracks = [];
+    _latestRawRoadDetections = const [];
     _lastVisualObservationAt = null;
+    _lastRoadObservationAt = null;
     _lastVisualSourceFrame = null;
     _lastVisualSequence = null;
     _lastVisualSimulationTime = null;
     _lastVisualFrameAge = null;
     _riskAlertService.clearActiveAlert();
     notifyListeners();
+  }
+
+  void _onImuUpdated() {
+    final now = DateTime.now();
+    _latestSensorSnapshot = _imuService.snapshot(now: now, speedKmh: _currentSpeed);
+    if (_latestSensorSnapshot.bumpDetected && !_lastBumpTriggeredCorroboration) {
+      _lastBumpTriggeredCorroboration = true;
+      _impactEventsCount++;
+      final corroborated = _roadHazardTracker.corroborateWithImpact(now);
+      if (corroborated != null) {
+        _persistRoadHazard(corroborated, now, sensorCorroborated: true);
+      }
+      _evaluateRisk();
+    } else if (!_latestSensorSnapshot.bumpDetected) {
+      _lastBumpTriggeredCorroboration = false;
+    }
   }
 
   Future<void> start({required bool locationAvailable}) async {
@@ -203,7 +317,9 @@ class RiskManager extends ChangeNotifier {
     if (locationAvailable) {
       _positionSubscription = _gpsService.getPositionStream().listen(_onPosition);
     }
-    _evaluationTimer = Timer.periodic(const Duration(milliseconds: 500), (_) => _evaluateRisk());
+    _evaluationTimer =
+        Timer.periodic(const Duration(milliseconds: 500), (_) => _evaluateRisk());
+    _runPersistenceTask(_syncSessionSummary);
   }
 
   Future<WeatherCondition?> refreshLiveWeather() async {
@@ -244,6 +360,11 @@ class RiskManager extends ChangeNotifier {
       _currentSpeed = reading.valueKmh;
       _lastSpeedTimestamp = reading.timestamp;
       _invalidSpeedReadings = 0;
+      _imuService.tryAutoCalibrateForwardAxis(
+        gpsSpeedKmh: reading.valueKmh,
+        speedDeltaMps: _gpsService.lastSpeedDeltaMps,
+      );
+      _updateTripTelemetry(position.latitude, position.longitude, reading.timestamp);
     } else {
       _invalidSpeedReadings++;
     }
@@ -257,6 +378,39 @@ class RiskManager extends ChangeNotifier {
     notifyListeners();
   }
 
+  void _updateTripTelemetry(double lat, double lon, DateTime now) {
+    if (_lastDistanceCoord != null) {
+      final distM = HazardStore.haversineMeters(
+        _lastDistanceCoord!.lat,
+        _lastDistanceCoord!.lon,
+        lat,
+        lon,
+      );
+      if (distM > 1.5 && distM < 250.0) {
+        _tripDistanceKm += distM / 1000.0;
+        _lastDistanceCoord = (lat: lat, lon: lon);
+      }
+    } else {
+      _lastDistanceCoord = (lat: lat, lon: lon);
+    }
+
+    if (_persistenceEnabled) {
+      final needCoverage = _lastCoverageCoord == null ||
+          HazardStore.haversineMeters(
+                  _lastCoverageCoord!.lat, _lastCoverageCoord!.lon, lat, lon) >=
+              18.0;
+      if (needCoverage) {
+        _lastCoverageCoord = (lat: lat, lon: lon);
+        _runPersistenceTask(() => _hazardStore.recordObservedCoverage(
+              latitude: lat,
+              longitude: lon,
+              source: currentSessionSource,
+              observedAt: now,
+            ));
+      }
+    }
+  }
+
   void updateDetections(
     List<DetectedObject> detections, {
     DateTime? observationTime,
@@ -264,17 +418,141 @@ class RiskManager extends ChangeNotifier {
     int? sequenceNumber,
     double? simulationTime,
     Duration? frameAge,
+    int? trafficInferenceMs,
+    String? delegate,
   }) {
     final now = observationTime ?? DateTime.now();
-    _currentTracks = _tracker.updateTracks(detections, observationTime: now);
+
+    // Partition traffic actors vs any road-hazard labels included in a unified model
+    final trafficDetections = <DetectedObject>[];
+    final inlineRoadDetections = <RoadHazardDetection>[];
+    for (final d in detections) {
+      if (d.type == RoadObjectType.roadHazard) {
+        final cls = RoadHazardClassMetadata.fromLabel(d.label);
+        if (cls != null) {
+          inlineRoadDetections.add(RoadHazardDetection(
+            hazardClass: cls,
+            confidence: d.confidence,
+            boundingBox: d.boundingBox,
+            observedAt: now,
+          ));
+        }
+      } else if (d.type != RoadObjectType.ignored) {
+        trafficDetections.add(d);
+      }
+    }
+
+    _currentTracks = _tracker.updateTracks(trafficDetections, observationTime: now);
     _lastVisualObservationAt = now;
     _lastVisualSourceFrame = sourceFrame;
     _lastVisualSequence = sequenceNumber;
     _lastVisualSimulationTime = simulationTime;
     _lastVisualFrameAge = frameAge;
-    // Do not wait for the 500 ms periodic tick after a fresh YOLO result.
+
+    if (trafficInferenceMs != null) {
+      _scheduler.recordTrafficInference(
+        durationMs: trafficInferenceMs,
+        delegate: delegate,
+        now: now,
+      );
+    }
+    if (inlineRoadDetections.isNotEmpty) {
+      updateRoadHazardDetections(inlineRoadDetections, observationTime: now);
+      return;
+    }
+
+    _evaluateRisk();
+    if (frameAge != null) {
+      _endToEndLatencyMs = frameAge.inMilliseconds + _lastRiskEvaluationDurationMs;
+    }
+    notifyListeners();
+  }
+
+  /// Updates the road-surface hazard perception pipeline independently from
+  /// traffic detection, logging confirmed hazards to SQLite asynchronously.
+  void updateRoadHazardDetections(
+    List<RoadHazardDetection> detections, {
+    DateTime? observationTime,
+    int? inferenceDurationMs,
+    String? delegate,
+  }) {
+    final now = observationTime ?? DateTime.now();
+    _latestRawRoadDetections = detections;
+    _currentRoadTracks =
+        _roadHazardTracker.updateDetections(detections, observationTime: now);
+    _lastRoadObservationAt = now;
+
+    if (inferenceDurationMs != null) {
+      _scheduler.recordRoadInference(
+        durationMs: inferenceDurationMs,
+        delegate: delegate,
+        now: now,
+      );
+    }
+
+    // Persist confirmed road hazards asynchronously without blocking inference/UI
+    for (final track in _currentRoadTracks) {
+      if (track.isConfirmed && !track.alreadyLogged) {
+        track.alreadyLogged = true;
+        _roadHazardsCount++;
+        _persistRoadHazard(track, now);
+      }
+    }
+
     _evaluateRisk();
     notifyListeners();
+  }
+
+  void _persistRoadHazard(
+    TrackedRoadHazard track,
+    DateTime now, {
+    bool sensorCorroborated = false,
+  }) {
+    if (!_persistenceEnabled) return;
+
+    double? lat;
+    double? lon;
+    double accuracyM = 15.0;
+    double? bearing;
+    double? speed;
+
+    if (_carlaDemoService.isCarlaActive && _carlaDemoService.latestTelemetry != null) {
+      final t = _carlaDemoService.latestTelemetry!;
+      lat = t.latitude;
+      lon = t.longitude;
+      accuracyM = t.gpsAccuracyM ?? 5.0;
+      bearing = t.headingDeg;
+      speed = t.speedKmh;
+    } else if (_latestPosition != null) {
+      lat = _latestPosition!.latitude;
+      lon = _latestPosition!.longitude;
+      accuracyM = _latestPosition!.accuracy;
+      bearing = _latestPosition!.heading;
+      speed = _currentSpeed;
+    }
+
+    if (lat == null || lon == null) return;
+
+    _runPersistenceTask(() async {
+      await _hazardStore.recordHazardObservation(
+        hazardClass: track.hazardClass,
+        observationLat: lat!,
+        observationLon: lon!,
+        locationAccuracyMeters: accuracyM,
+        bearingDegrees: bearing,
+        confidence: track.meanConfidence,
+        observedAt: now,
+        speedKmh: speed,
+        sensorCorroborated: sensorCorroborated || track.corroboratedByImpact,
+        bumpPeakMps2:
+            sensorCorroborated ? _latestSensorSnapshot.dynamicAccelerationMps2 : null,
+        source: currentSessionSource,
+        encountered: track.encountered,
+      );
+      if (_cloudSyncService.isConfigured) {
+        await _cloudSyncService.syncPendingHazards();
+      }
+    });
   }
 
   void markVisualInputStale() {
@@ -285,19 +563,28 @@ class RiskManager extends ChangeNotifier {
     _lastVisualFrameAge = null;
     _lastVisualSimulationTime = null;
     _tracker.reset();
+    _tempoMemory.reset();
+    _roadHazardTracker.reset();
     _currentTracks = [];
+    _currentRoadTracks = [];
+    _latestRawRoadDetections = const [];
     _evaluateRisk();
     notifyListeners();
   }
 
   void resetTracking() {
     _tracker.reset();
+    _tempoMemory.reset();
+    _roadHazardTracker.reset();
     _currentTracks = [];
+    _currentRoadTracks = [];
+    _latestRawRoadDetections = const [];
     _lastVisualObservationAt = null;
+    _lastRoadObservationAt = null;
     _lastVisualSourceFrame = null;
     _lastVisualSequence = null;
-    _lastVisualFrameAge = null;
     _lastVisualSimulationTime = null;
+    _lastVisualFrameAge = null;
     notifyListeners();
   }
 
@@ -325,6 +612,7 @@ class RiskManager extends ChangeNotifier {
     _currentTracks = _currentTracks
         .where((track) => now.difference(track.lastSeen) <= ObjectTracker.maxTrackAge)
         .toList();
+
     if (_carlaDemoService.isRunning && !_carlaDemoService.isCarlaActive) {
       _setStaleCarlaAssessment();
       return;
@@ -335,26 +623,48 @@ class RiskManager extends ChangeNotifier {
       _setStaleCarlaAssessment();
       return;
     }
+
     final trackState = _trackState();
     final context = _carlaDemoService.isCarlaActive
         ? _carlaContext(now, trackState)
         : _physicalContext(now, trackState);
+
     _lastContextVector = context;
     final engineTimer = Stopwatch()..start();
     final assessment = _riskEngine.assessRisk(context);
     engineTimer.stop();
     _lastRiskEvaluationDurationMs = engineTimer.elapsedMicroseconds ~/ 1000;
+
+    _safetyScoreSum += assessment.roadSafetyScore;
+    _safetyScoreSamples++;
+
     _applyAssessment(assessment, now);
   }
 
-  ({int vehicles, double closest, bool closing, bool developing, double? area, double? growth, bool fresh}) _trackState() {
+  ({
+    int vehicles,
+    int vrus,
+    double closest,
+    bool closing,
+    bool developing,
+    double? area,
+    double? growth,
+    bool fresh,
+  }) _trackState() {
     var closest = 1.0;
     TrackedObject? closestTrack;
     TrackedObject? developingTrack;
     var vehicles = 0;
+    var vrus = 0;
+
     for (final track in _currentTracks) {
-      if (track.type != RoadObjectType.roadVehicle) continue;
-      vehicles++;
+      if (track.type == RoadObjectType.roadVehicle) {
+        vehicles++;
+      } else if (track.type == RoadObjectType.vulnerableRoadUser) {
+        vrus++;
+      } else {
+        continue;
+      }
       final visualProxy = _visualProxy(track.proximity);
       if (visualProxy < closest) {
         closest = visualProxy;
@@ -365,11 +675,13 @@ class RiskManager extends ChangeNotifier {
         developingTrack = track;
       }
     }
+
     final visualFresh = _lastVisualObservationAt != null &&
         DateTime.now().difference(_lastVisualObservationAt!) <= ObjectTracker.maxTrackAge;
     final trendTrack = developingTrack ?? closestTrack;
     return (
       vehicles: vehicles,
+      vrus: vrus,
       closest: closest,
       closing: closestTrack?.closingRate == ClosingRate.closing,
       developing: developingTrack != null,
@@ -379,26 +691,83 @@ class RiskManager extends ChangeNotifier {
     );
   }
 
-  ContextVector _physicalContext(DateTime now, ({int vehicles, double closest, bool closing, bool developing, double? area, double? growth, bool fresh}) tracks) {
-    final staleSpeed = _lastSpeedTimestamp == null || now.difference(_lastSpeedTimestamp!).inSeconds > 5;
-    final speed = overrideSpeed ?? ((_invalidSpeedReadings >= 3 || staleSpeed) ? null : _currentSpeed);
+  ContextVector _physicalContext(
+    DateTime now,
+    ({
+      int vehicles,
+      int vrus,
+      double closest,
+      bool closing,
+      bool developing,
+      double? area,
+      double? growth,
+      bool fresh,
+    }) tracks,
+  ) {
+    final staleSpeed =
+        _lastSpeedTimestamp == null || now.difference(_lastSpeedTimestamp!).inSeconds > 5;
+    final speed =
+        overrideSpeed ?? ((_invalidSpeedReadings >= 3 || staleSpeed) ? null : _currentSpeed);
     final time = overrideIsNight == null
         ? _timeContextService.daylightCondition(now)
         : (overrideIsNight! ? DaylightCondition.night : DaylightCondition.day);
     final weather = overrideIsRaining == null
         ? _weather?.category ?? WeatherCategory.unknown
         : (overrideIsRaining! ? WeatherCategory.rain : WeatherCategory.clear);
-    // IMU directional classification is deliberately unavailable until phone
-    // mount orientation/calibration is implemented.
-    final motion = overrideIsErratic == true ? MotionClassification.hardBraking : MotionClassification.unknown;
+    final adverse = weather == WeatherCategory.rain ||
+        weather == WeatherCategory.heavyRain ||
+        weather == WeatherCategory.fog ||
+        time == DaylightCondition.night;
+
+    final sensorSnap = _imuService.snapshot(now: now, speedKmh: speed);
+    _latestSensorSnapshot = sensorSnap;
+
+    // Directional physical motion only emitted when mount orientation is calibrated
+    MotionClassification rawMotion = MotionClassification.unknown;
+    if (overrideIsErratic == true) {
+      rawMotion = MotionClassification.hardBraking;
+    } else if (sensorSnap.longitudinalAccelerationMps2 != null) {
+      rawMotion = MotionClassifier.classify(
+        speedKmh: speed,
+        longitudinalAcceleration: sensorSnap.longitudinalAccelerationMps2,
+      );
+    }
+    final motion = _persistMotion(rawMotion, now);
+
+    // Run TempoRisk & RoadGuard evaluation pipelines
+    _latestTempoRisk = _tempoMemory.updateFromTracks(
+      _currentTracks,
+      now: now,
+      egoSpeedKmh: speed,
+      adverseWeather: adverse,
+    );
+    final roadFresh = _lastRoadObservationAt == null ||
+        now.difference(_lastRoadObservationAt!) <= const Duration(seconds: 3);
+    _latestRoadAssessment = _roadGuardEngine.evaluate(
+      trackedHazards: _currentRoadTracks,
+      rawDetections: _latestRawRoadDetections,
+      sensorSnapshot: sensorSnap,
+      speedVariationKmh: _gpsService.lastSpeedVariationKmh,
+      currentSpeedKmh: speed,
+      gpsAccuracyMeters: _gpsService.lastAccuracyMeters,
+      gpsFresh: !staleSpeed && speed != null,
+      cameraFresh: tracks.fresh || roadFresh,
+      adverseWeather: adverse,
+    );
+
+    // Properly wire recovered OSM speed limit into physical ContextVector
+    final effectiveSpeedLimit =
+        overrideSpeedLimit ?? _speedLimitService.currentSpeedLimit ?? _configuredSpeedLimit;
+
     return ContextVector(
       currentSpeed: speed,
-      currentSpeedLimit: overrideSpeedLimit ?? _configuredSpeedLimit,
+      currentSpeedLimit: effectiveSpeedLimit,
       weatherCategory: weather,
       daylightCondition: time,
       visibilityMeters: _weather?.visibilityMeters,
       isWeatherAvailable: overrideIsRaining != null || (_weather?.isAvailable ?? false),
       nearbyVehicles: tracks.vehicles,
+      nearbyVrus: tracks.vrus,
       closestVehicleDistance: tracks.closest,
       isClosingIn: tracks.closing,
       isVisualApproachDeveloping: tracks.developing,
@@ -406,38 +775,148 @@ class RiskManager extends ChangeNotifier {
       visualGrowthPerSecond: tracks.growth,
       visualDataFresh: tracks.fresh,
       motion: motion,
+      longitudinalAcceleration: sensorSnap.longitudinalAccelerationMps2,
       telemetryFresh: true,
-      speedQualityReason: speed == null ? (_latestSpeedReading?.rejectionReason ?? (staleSpeed ? 'Stale GNSS timestamp' : 'Speed unavailable')) : null,
-      weatherQualityReason: _weather?.isAvailable == true ? null : (_weatherService.lastError ?? 'Weather unavailable'),
-      timeQualityReason: time == DaylightCondition.unknown ? 'Location-derived day/night context unavailable' : null,
+      speedQualityReason: speed == null
+          ? (_latestSpeedReading?.rejectionReason ??
+              (staleSpeed ? 'Stale GNSS timestamp' : 'Speed unavailable'))
+          : null,
+      weatherQualityReason: _weather?.isAvailable == true
+          ? null
+          : (_weatherService.lastError ?? 'Weather unavailable'),
+      timeQualityReason:
+          time == DaylightCondition.unknown ? 'Location-derived day/night context unavailable' : null,
+      tempoRisk: _latestTempoRisk,
+      roadHazard: _latestRoadAssessment,
+      sensorAnalytics: sensorSnap,
+      evaluationMode: _evaluationMode,
     );
   }
 
-  ContextVector _carlaContext(DateTime now, ({int vehicles, double closest, bool closing, bool developing, double? area, double? growth, bool fresh}) tracks) {
+  ContextVector _carlaContext(
+    DateTime now,
+    ({
+      int vehicles,
+      int vrus,
+      double closest,
+      bool closing,
+      bool developing,
+      double? area,
+      double? growth,
+      bool fresh,
+    }) tracks,
+  ) {
     final telemetry = _carlaDemoService.latestTelemetry!;
+    _updateTripTelemetry(telemetry.latitude, telemetry.longitude, now);
+
+    if (_carlaPreviousSpeed != null) {
+      _carlaSpeedVariationKmh = (telemetry.speedKmh - _carlaPreviousSpeed!).abs();
+    }
+    _carlaPreviousSpeed = telemetry.speedKmh;
+
     final weather = overrideIsRaining == null
         ? (telemetry.isRaining == null
             ? WeatherCategory.unknown
             : telemetry.isRaining!
-                ? WeatherCategory.rain
-                : WeatherCategory.clear)
+                ? (telemetry.visibilityCategory?.toLowerCase() == 'heavy_rain'
+                    ? WeatherCategory.heavyRain
+                    : WeatherCategory.rain)
+                : (telemetry.visibilityCategory?.toLowerCase() == 'foggy'
+                    ? WeatherCategory.fog
+                    : WeatherCategory.clear))
         : (overrideIsRaining! ? WeatherCategory.rain : WeatherCategory.clear);
     final day = overrideIsNight == null
-        ? (telemetry.isNight == null ? DaylightCondition.unknown : telemetry.isNight! ? DaylightCondition.night : DaylightCondition.day)
+        ? (telemetry.isNight == null
+            ? DaylightCondition.unknown
+            : telemetry.isNight!
+                ? DaylightCondition.night
+                : DaylightCondition.day)
         : (overrideIsNight! ? DaylightCondition.night : DaylightCondition.day);
+    final adverse = weather == WeatherCategory.rain ||
+        weather == WeatherCategory.heavyRain ||
+        weather == WeatherCategory.fog ||
+        day == DaylightCondition.night;
+
     final rawMotion = overrideIsErratic == true
         ? MotionClassification.hardBraking
-        : MotionClassifier.classify(speedKmh: telemetry.speedKmh, longitudinalAcceleration: telemetry.longitudinalAcceleration);
+        : MotionClassifier.classify(
+            speedKmh: telemetry.speedKmh,
+            longitudinalAcceleration: telemetry.longitudinalAcceleration,
+          );
     final motion = _persistMotion(rawMotion, now);
+
+    final effectiveSpeed = overrideSpeed ?? telemetry.speedKmh;
+    final dynamicAccel = math.max(
+      0.0,
+      math.sqrt(telemetry.accelX * telemetry.accelX + telemetry.accelY * telemetry.accelY),
+    );
+    final carlaBump = (telemetry.collisionImpulse ?? 0.0) > 1.0 || dynamicAccel >= 6.0;
+    final gyroMag = telemetry.gyroMagnitude;
+
+    final carlaSensorSnap = SensorAnalyticsSnapshot(
+      accelX: telemetry.accelX,
+      accelY: telemetry.accelY,
+      accelZ: telemetry.accelZ,
+      rawAccelMagnitude: telemetry.accelMagnitude,
+      dynamicAccelerationMps2: dynamicAccel,
+      longitudinalAccelerationMps2: telemetry.longitudinalAcceleration,
+      gyroX: telemetry.gyroX ?? 0.0,
+      gyroY: telemetry.gyroY ?? 0.0,
+      gyroZ: telemetry.gyroZ ?? 0.0,
+      gyroMagnitudeRadSec: gyroMag,
+      bumpDetected: carlaBump,
+      bumpIntensity: (dynamicAccel / 8.0).clamp(0.0, 1.0),
+      suddenAccelerationDetected: rawMotion == MotionClassification.rapidAcceleration,
+      suddenBrakingDetected: rawMotion == MotionClassification.hardBraking,
+      turningContext: gyroMag >= ImuService.sharpTurnGyroThresholdRadSec
+          ? TurningContext.sharpManeuver
+          : gyroMag >= ImuService.turnGyroThresholdRadSec
+              ? TurningContext.turning
+              : TurningContext.straight,
+      calibrationState: MountCalibrationState.fullyCalibrated,
+      calibrationConfidence: 1.0,
+      accelSampleRateHz: 10.0,
+      gyroSampleRateHz: telemetry.gyroX != null ? 10.0 : 0.0,
+      isAccelFresh: !telemetry.isStale,
+      isGyroFresh: telemetry.gyroX != null && !telemetry.isStale,
+      lastAccelAt: telemetry.receivedAt,
+      lastGyroAt: telemetry.gyroX != null ? telemetry.receivedAt : null,
+    );
+    _latestSensorSnapshot = carlaSensorSnap;
+
+    _latestTempoRisk = _tempoMemory.updateFromTracks(
+      _currentTracks,
+      now: now,
+      egoSpeedKmh: effectiveSpeed,
+      adverseWeather: adverse,
+    );
+    _latestRoadAssessment = _roadGuardEngine.evaluate(
+      trackedHazards: _currentRoadTracks,
+      rawDetections: _latestRawRoadDetections,
+      sensorSnapshot: carlaSensorSnap,
+      speedVariationKmh: _carlaSpeedVariationKmh,
+      currentSpeedKmh: effectiveSpeed,
+      gpsAccuracyMeters: telemetry.gpsAccuracyM ?? 5.0,
+      gpsFresh: !telemetry.isStale,
+      cameraFresh: tracks.fresh,
+      adverseWeather: adverse,
+    );
+
     return ContextVector(
-      currentSpeed: overrideSpeed ?? telemetry.speedKmh,
-      currentSpeedLimit: overrideSpeedLimit ?? telemetry.speedLimit ?? _configuredSpeedLimit,
+      currentSpeed: effectiveSpeed,
+      currentSpeedLimit:
+          overrideSpeedLimit ?? telemetry.speedLimit ?? _configuredSpeedLimit,
       weatherCategory: weather,
       daylightCondition: day,
       visibilityMeters: _carlaVisibilityMetres(telemetry.visibilityCategory),
-      isWeatherAvailable: telemetry.isRaining != null || telemetry.visibilityCategory != null || overrideIsRaining != null,
-      visibilityAssessment: _carlaVisibility(telemetry.visibilityCategory, weather, day),
+      isWeatherAvailable:
+          telemetry.isRaining != null ||
+          telemetry.visibilityCategory != null ||
+          overrideIsRaining != null,
+      visibilityAssessment:
+          _carlaVisibility(telemetry.visibilityCategory, weather, day),
       nearbyVehicles: tracks.vehicles,
+      nearbyVrus: tracks.vrus,
       closestVehicleDistance: tracks.closest,
       isClosingIn: tracks.closing,
       isVisualApproachDeveloping: tracks.developing,
@@ -449,20 +928,39 @@ class RiskManager extends ChangeNotifier {
       telemetryFresh: !telemetry.isStale,
       weatherQualityReason: 'CARLA scenario weather unavailable',
       timeQualityReason: 'CARLA scenario day/night unavailable',
+      tempoRisk: _latestTempoRisk,
+      roadHazard: _latestRoadAssessment,
+      sensorAnalytics: carlaSensorSnap,
+      evaluationMode: _evaluationMode,
     );
   }
 
-  VisibilityAssessment _carlaVisibility(String? category, WeatherCategory weather, DaylightCondition day) {
+  VisibilityAssessment _carlaVisibility(
+    String? category,
+    WeatherCategory weather,
+    DaylightCondition day,
+  ) {
     final normalized = category?.toLowerCase();
-    if (normalized == 'poor' || normalized == 'foggy' || normalized == 'heavy_rain') return VisibilityAssessment.poor;
-    if (normalized == 'adequate' || normalized == 'clear') return VisibilityAssessment.adequate;
-    return ContextVector.calculateVisibility(weatherCategory: weather, daylightCondition: day, visibilityMeters: null, isWeatherAvailable: false);
+    if (normalized == 'poor' || normalized == 'foggy' || normalized == 'heavy_rain') {
+      return VisibilityAssessment.poor;
+    }
+    if (normalized == 'adequate' || normalized == 'clear') {
+      return VisibilityAssessment.adequate;
+    }
+    return ContextVector.calculateVisibility(
+      weatherCategory: weather,
+      daylightCondition: day,
+      visibilityMeters: null,
+      isWeatherAvailable: false,
+    );
   }
 
-  int? _carlaVisibilityMetres(String? category) => category?.toLowerCase() == 'poor' ? 500 : null;
+  int? _carlaVisibilityMetres(String? category) =>
+      category?.toLowerCase() == 'poor' ? 500 : null;
 
   MotionClassification _persistMotion(MotionClassification candidate, DateTime now) {
-    if (candidate == MotionClassification.unknown || candidate == MotionClassification.normal) {
+    if (candidate == MotionClassification.unknown ||
+        candidate == MotionClassification.normal) {
       _resetMotion();
       return candidate;
     }
@@ -472,7 +970,8 @@ class RiskManager extends ChangeNotifier {
       _stableMotion = MotionClassification.unknown;
       return _stableMotion;
     }
-    if (_motionCandidateSince != null && now.difference(_motionCandidateSince!).inMilliseconds >= 350) {
+    if (_motionCandidateSince != null &&
+        now.difference(_motionCandidateSince!).inMilliseconds >= 350) {
       _stableMotion = candidate;
     }
     return _stableMotion;
@@ -505,8 +1004,12 @@ class RiskManager extends ChangeNotifier {
     }
     if (_pendingSince != null &&
         now.difference(_pendingSince!) >= RiskConfirmationPolicy.delayFor(next)) {
-      final changed = _currentAssessment.level != next.level || _currentAssessment.primaryReason != next.primaryReason;
-      _currentAssessment = next.copyWith(raisedAt: changed ? now : _currentAssessment.raisedAt, previousLevel: changed ? _currentAssessment.level : _currentAssessment.previousLevel);
+      final changed = _currentAssessment.level != next.level ||
+          _currentAssessment.primaryReason != next.primaryReason;
+      _currentAssessment = next.copyWith(
+        raisedAt: changed ? now : _currentAssessment.raisedAt,
+        previousLevel: changed ? _currentAssessment.level : _currentAssessment.previousLevel,
+      );
       _cooldownUntil = now.add(const Duration(seconds: 3));
       if (changed) {
         _recordAlert(_currentAssessment);
@@ -518,10 +1021,17 @@ class RiskManager extends ChangeNotifier {
 
   void _setStaleCarlaAssessment() {
     _lastContextVector = ContextVector(
-      currentSpeed: null, currentSpeedLimit: null, weatherCategory: WeatherCategory.unknown,
-      daylightCondition: DaylightCondition.unknown, visibilityMeters: null, isWeatherAvailable: false,
-      nearbyVehicles: 0, closestVehicleDistance: 1, isClosingIn: false,
-      motion: MotionClassification.unknown, telemetryFresh: false,
+      currentSpeed: null,
+      currentSpeedLimit: null,
+      weatherCategory: WeatherCategory.unknown,
+      daylightCondition: DaylightCondition.unknown,
+      visibilityMeters: null,
+      isWeatherAvailable: false,
+      nearbyVehicles: 0,
+      closestVehicleDistance: 1,
+      isClosingIn: false,
+      motion: MotionClassification.unknown,
+      telemetryFresh: false,
       visualDataFresh: false,
       speedQualityReason: 'CARLA telemetry unavailable',
     );
@@ -543,27 +1053,86 @@ class RiskManager extends ChangeNotifier {
   }
 
   double _visualProxy(ProximityCategory proximity) => switch (proximity) {
-    ProximityCategory.veryNear => 0.1,
-    ProximityCategory.near => 0.3,
-    ProximityCategory.medium => 0.6,
-    ProximityCategory.far || ProximityCategory.unknown => 1.0,
-  };
+        ProximityCategory.veryNear => 0.1,
+        ProximityCategory.near => 0.3,
+        ProximityCategory.medium => 0.6,
+        ProximityCategory.far || ProximityCategory.unknown => 1.0,
+      };
 
   void _recordAlert(RiskAssessment assessment) {
-    _recentAlerts.insert(0, RiskEvent(
+    final pos = _carlaDemoService.isCarlaActive && _carlaDemoService.latestTelemetry != null
+        ? (
+            lat: _carlaDemoService.latestTelemetry!.latitude,
+            lon: _carlaDemoService.latestTelemetry!.longitude,
+          )
+        : _latestPosition != null
+            ? (lat: _latestPosition!.latitude, lon: _latestPosition!.longitude)
+            : null;
+
+    final domain = assessment.roadRiskLevel != RiskLevel.low &&
+            assessment.roadRiskLevel == assessment.level
+        ? RiskEventDomain.roadSurface
+        : RiskEventDomain.traffic;
+    if (domain == RiskEventDomain.traffic) {
+      _collisionWarningsCount++;
+    }
+
+    final event = RiskEvent(
       level: assessment.level,
+      domain: domain,
       reason: assessment.primaryReason,
       recommendation: assessment.recommendation,
       evidence: List.unmodifiable(assessment.evidenceReasons),
       timestamp: assessment.raisedAt ?? DateTime.now(),
+      trafficRiskScore: assessment.trafficRiskScore,
+      roadSafetyScore: assessment.roadSafetyScore,
+      speedKmh: _lastContextVector.currentSpeed,
+      latitude: pos?.lat,
+      longitude: pos?.lon,
+      source: currentSessionSource,
+    );
+
+    _recentAlerts.insert(0, event);
+    if (_recentAlerts.length > 50) _recentAlerts.removeLast();
+
+    _runPersistenceTask(() => _hazardStore.insertRiskEvent(_sessionId, event));
+    _runPersistenceTask(_syncSessionSummary);
+  }
+
+  void _runPersistenceTask(Future<void> Function() task) {
+    if (!_persistenceEnabled) return;
+    unawaited(
+      task().catchError((Object e) {
+        if (e is StateError) {
+          _persistenceEnabled = false;
+        }
+        debugPrint('[RiskManager] Persistence skipped: $e');
+      }),
+    );
+  }
+
+  Future<void> _syncSessionSummary() async {
+    final avgSafety =
+        _safetyScoreSamples == 0 ? 100.0 : _safetyScoreSum / _safetyScoreSamples;
+    await _hazardStore.upsertTripSession(TripSessionRecord(
+      sessionId: _sessionId,
+      source: currentSessionSource,
+      startedAt: _sessionStartedAt,
+      endedAt: DateTime.now(),
+      distanceKm: _tripDistanceKm,
+      averageSafetyScore: avgSafety,
+      collisionWarnings: _collisionWarningsCount,
+      roadHazardsDetected: _roadHazardsCount,
+      impactEvents: _impactEventsCount,
+      weatherSummary: _lastContextVector.weatherCategory.name,
     ));
-    if (_recentAlerts.length > 5) _recentAlerts.removeLast();
   }
 
   @override
   void dispose() {
     _carlaDemoService.removeListener(_onCarlaServiceChanged);
-    _imuService.stop();
+    _imuService.removeListener(_onImuUpdated);
+    _imuService.dispose();
     _positionSubscription?.cancel();
     _evaluationTimer?.cancel();
     _riskAlertService.dispose();

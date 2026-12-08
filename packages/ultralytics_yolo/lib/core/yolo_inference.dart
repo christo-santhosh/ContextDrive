@@ -292,7 +292,7 @@ class YOLOInference {
 
   Map<String, dynamic> _createDetectionMap(Map<String, dynamic> box) {
     return {
-      'classIndex': 0,
+      'classIndex': MapConverter.safeGetInt(box, 'classIndex'),
       'className': MapConverter.safeGetString(box, 'class'),
       'confidence': MapConverter.safeGetDouble(box, 'confidence'),
       'boundingBox': {

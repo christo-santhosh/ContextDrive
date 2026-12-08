@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
@@ -8,10 +10,17 @@ import 'package:ultralytics_yolo/ultralytics_yolo.dart';
 import '../models/detected_object.dart';
 import '../models/app_state.dart';
 import '../models/context_vector.dart';
+import '../models/road_hazard.dart';
 import '../managers/risk_manager.dart';
 import '../services/carla_demo_service.dart';
 import '../services/carla_camera_stream_service.dart';
+import '../services/road_hazard_detector_service.dart';
 import 'debug_settings_sheet.dart';
+import 'diagnostics_screen.dart';
+import 'risk_dashboard_screen.dart';
+import 'road_map_screen.dart';
+import 'trip_history_screen.dart';
+import 'widgets/road_hazard_painter.dart';
 
 enum PerceptionSource {
   phoneCamera,
@@ -19,7 +28,12 @@ enum PerceptionSource {
 }
 
 class HomeScreen extends StatefulWidget {
-  const HomeScreen({super.key});
+  const HomeScreen({
+    super.key,
+    this.enableMapNetworkTiles = true,
+  });
+
+  final bool enableMapNetworkTiles;
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
@@ -27,7 +41,9 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   final YOLOViewController _yoloController = YOLOViewController();
+  final RoadHazardDetectorService _roadDetector = RoadHazardDetectorService();
 
+  int _selectedTabIndex = 0;
   PerceptionSource _perceptionSource = PerceptionSource.phoneCamera;
   YOLO? _carlaYolo;
   bool _isCarlaYoloInitialized = false;
@@ -36,6 +52,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   // between video frames so the overlay does not blink at the CARLA stream
   // frame rate while inference runs at a lower rate.
   List<DetectedObject> _carlaDetections = [];
+  List<RoadHazardDetection> _latestRoadDetections = [];
   int? _lastProcessedSequence;
   CarlaCameraStreamService? _streamService;
 
@@ -259,27 +276,21 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         await _carlaYolo!.loadModel();
         _isCarlaYoloInitialized = true;
       }
+      final sw = Stopwatch()..start();
       final results = await _carlaYolo!.predict(frame.imageBytes);
+      sw.stop();
       final rawDetections = results['detections'] as List<dynamic>? ?? [];
-      List<DetectedObject> mapped = [];
+      final mapped = <DetectedObject>[];
       for (final item in rawDetections) {
         if (item is Map) {
           final yoloRes = YOLOResult.fromMap(item);
-          RoadObjectType type = RoadObjectType.ignored;
-          if (yoloRes.className == 'car' ||
-              yoloRes.className == 'motorcycle' ||
-              yoloRes.className == 'bus' ||
-              yoloRes.className == 'truck') {
-            type = RoadObjectType.roadVehicle;
-          }
-          if (type != RoadObjectType.ignored) {
+          final type = DetectionLabelNormalizer.classify(yoloRes.className);
+          if (type == RoadObjectType.roadVehicle ||
+              type == RoadObjectType.vulnerableRoadUser) {
             final box = _validNormalizedBox(yoloRes.normalizedBox);
             if (box == null) continue;
             mapped.add(DetectedObject(
-              // A class may oscillate between car/truck/bus in adjacent YOLO
-              // frames. Risk and display tracking need a stable vehicle
-              // identity, not the class name shown to a user.
-              label: 'road_vehicle',
+              label: yoloRes.className,
               confidence: yoloRes.confidence,
               boundingBox: box,
               type: type,
@@ -292,6 +303,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           _perceptionSource == PerceptionSource.carlaVirtualCamera &&
           !frame.isStale) {
         final riskManager = context.read<RiskManager>();
+        riskManager.inferenceScheduler.recordTrafficInference(
+          durationMs: (results['inferenceMs'] as num?)?.toInt() ?? sw.elapsedMilliseconds,
+          delegate: results['accelerator']?.toString(),
+          now: DateTime.now(),
+        );
         riskManager.updateDetections(
           mapped,
           // The tracker timeline is based on when this image arrived, not
@@ -303,13 +319,21 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           simulationTime: frame.simulationTime,
           frameAge: frameAge,
         );
+        if (riskManager.inferenceScheduler
+            .shouldRunRoadInferenceNext(roadBusy: _roadDetector.isBusy)) {
+          unawaited(_scheduleRoadHazardInference(
+            frame.imageBytes,
+            observationTime: frame.receivedAt,
+          ));
+        }
         setState(() {
           // Draw the ObjectTracker's EMA-smoothed boxes rather than raw YOLO
           // rectangles. A short missed-detection grace avoids visual blinking;
           // stale-camera protection still removes all overlays promptly.
           _carlaDetections = riskManager.currentTracks
               .where((track) =>
-                  track.type == RoadObjectType.roadVehicle &&
+                  (track.type == RoadObjectType.roadVehicle ||
+                      track.type == RoadObjectType.vulnerableRoadUser) &&
                   track.framesMissed <= 2)
               .map((track) => DetectedObject(
                     label: track.label,
@@ -330,6 +354,30 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         _onCarlaStreamFrame();
       }
     }
+  }
+
+  Future<void> _scheduleRoadHazardInference(
+    Uint8List jpegBytes, {
+    required DateTime observationTime,
+  }) async {
+    final res = await _roadDetector.detectFromJpeg(
+      jpegBytes,
+      observationTime: observationTime,
+    );
+    if (!mounted) return;
+    final riskManager = context.read<RiskManager>();
+    riskManager.inferenceScheduler.recordRoadInference(
+      durationMs: res.durationMs,
+      delegate: res.delegate,
+      now: DateTime.now(),
+    );
+    riskManager.updateRoadHazardDetections(
+      res.detections,
+      observationTime: observationTime,
+    );
+    setState(() {
+      _latestRoadDetections = res.detections;
+    });
   }
 
   Future<void> _togglePerceptionSource() async {
@@ -403,6 +451,21 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             offstage: _perceptionSource != PerceptionSource.phoneCamera,
             child: _buildPhysicalCameraFeed(),
           ),
+          if (_perceptionSource == PerceptionSource.phoneCamera)
+            IgnorePointer(
+              child: Consumer<RiskManager>(
+                builder: (context, rm, _) => CustomPaint(
+                  painter: RoadHazardOverlayPainter(
+                    trafficDetections: const [],
+                    trackedObjects: rm.currentTracks,
+                    roadDetections: _latestRoadDetections,
+                    trackedRoadHazards: rm.currentRoadTracks,
+                    sourceSize: Size.zero,
+                    roadRoiBottomFraction: _roadDetector.roiBottomFraction,
+                  ),
+                ),
+              ),
+            ),
           if (_perceptionSource == PerceptionSource.carlaVirtualCamera)
             _buildCarlaVirtualCameraFeed(),
         ],
@@ -415,28 +478,34 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       modelPath: 'yolo26n',
       task: YOLOTask.detect,
       controller: _yoloController,
+      streamingConfig: const YOLOStreamingConfig(
+        includeOriginalImage: true,
+        maxFPS: 15,
+      ),
       onModelLoad: (path, task) {
         if (mounted) {
-          // Model is successfully loaded and running
           context.read<AppStateModel>().setState(AppState.ready);
         }
       },
       onModelError: (error, path, task) {
         if (mounted) {
-          context.read<AppStateModel>().setState(AppState.modelFailed, error: "Failed to load model: $error");
+          context.read<AppStateModel>().setState(
+            AppState.modelFailed,
+            error: "Failed to load model: $error",
+          );
         }
       },
-      onResult: (results) {
+      onStreamingData: (data) {
         if (!mounted || _perceptionSource != PerceptionSource.phoneCamera) return;
-        List<DetectedObject> mappedDetections = [];
-        for (var r in results) {
-          RoadObjectType type = RoadObjectType.ignored;
-          if (r.className == 'car' || r.className == 'motorcycle' || 
-              r.className == 'bus' || r.className == 'truck') {
-            type = RoadObjectType.roadVehicle;
-          }
-
-          if (type != RoadObjectType.ignored) {
+        final now = DateTime.now();
+        final rawList = data['detections'] as List<dynamic>? ?? const [];
+        final mappedDetections = <DetectedObject>[];
+        for (final item in rawList) {
+          if (item is! Map) continue;
+          final r = YOLOResult.fromMap(item);
+          final type = DetectionLabelNormalizer.classify(r.className);
+          if (type == RoadObjectType.roadVehicle ||
+              type == RoadObjectType.vulnerableRoadUser) {
             final box = _validNormalizedBox(r.normalizedBox);
             if (box == null) continue;
             mappedDetections.add(DetectedObject(
@@ -447,7 +516,23 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             ));
           }
         }
-        context.read<RiskManager>().updateDetections(mappedDetections);
+        final riskManager = context.read<RiskManager>();
+        final procMs = (data['processingTimeMs'] as num?)?.toInt() ?? 0;
+        if (procMs > 0) {
+          riskManager.inferenceScheduler.recordTrafficInference(
+            durationMs: procMs,
+            now: now,
+          );
+        }
+        riskManager.updateDetections(mappedDetections, observationTime: now);
+
+        final origBytes = data['originalImage'];
+        if (origBytes is Uint8List &&
+            origBytes.isNotEmpty &&
+            riskManager.inferenceScheduler
+                .shouldRunRoadInferenceNext(roadBusy: _roadDetector.isBusy)) {
+          unawaited(_scheduleRoadHazardInference(origBytes, observationTime: now));
+        }
       },
     );
   }
@@ -479,13 +564,20 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 fit: BoxFit.cover,
                 gaplessPlayback: true,
               ),
-              CustomPaint(
-                painter: BoundingBoxPainter(
-                  detections: status == CarlaStreamStatus.connected && !frame.isStale
-                      ? _carlaDetections
-                      : const [],
-                  sourceSize: Size(frame.width.toDouble(), frame.height.toDouble()),
-                ),
+              Consumer<RiskManager>(
+                builder: (context, rm, _) {
+                  final showBoxes = status == CarlaStreamStatus.connected && !frame.isStale;
+                  return CustomPaint(
+                    painter: RoadHazardOverlayPainter(
+                      trafficDetections: showBoxes ? _carlaDetections : const [],
+                      trackedObjects: showBoxes ? rm.currentTracks : const [],
+                      roadDetections: showBoxes ? _latestRoadDetections : const [],
+                      trackedRoadHazards: showBoxes ? rm.currentRoadTracks : const [],
+                      sourceSize: Size(frame.width.toDouble(), frame.height.toDouble()),
+                      roadRoiBottomFraction: _roadDetector.roiBottomFraction,
+                    ),
+                  );
+                },
               ),
               if (status == CarlaStreamStatus.stale)
                 Positioned(
@@ -728,10 +820,53 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           ),
         ],
       ),
-      body: Consumer<AppStateModel>(
-        builder: (context, appState, _) {
-          return _buildStateUI(appState);
-        },
+      body: Stack(
+        fit: StackFit.expand,
+        children: [
+          Offstage(
+            offstage: _selectedTabIndex != 0,
+            child: Consumer<AppStateModel>(
+              builder: (context, appState, _) => _buildStateUI(appState),
+            ),
+          ),
+          if (_selectedTabIndex == 1) const RiskDashboardScreen(),
+          if (_selectedTabIndex == 2)
+            RoadMapScreen(enableNetworkTiles: widget.enableMapNetworkTiles),
+          if (_selectedTabIndex == 3) const TripHistoryScreen(),
+          if (_selectedTabIndex == 4) const DiagnosticsScreen(),
+        ],
+      ),
+      bottomNavigationBar: BottomNavigationBar(
+        currentIndex: _selectedTabIndex,
+        onTap: (idx) => setState(() => _selectedTabIndex = idx),
+        type: BottomNavigationBarType.fixed,
+        backgroundColor: const Color(0xFF12151C),
+        selectedItemColor: Colors.cyanAccent,
+        unselectedItemColor: Colors.white54,
+        selectedFontSize: 11,
+        unselectedFontSize: 10.5,
+        items: const [
+          BottomNavigationBarItem(
+            icon: Icon(Icons.videocam_outlined),
+            label: 'Live',
+          ),
+          BottomNavigationBarItem(
+            icon: Icon(Icons.analytics_outlined),
+            label: 'Dashboard',
+          ),
+          BottomNavigationBarItem(
+            icon: Icon(Icons.map_outlined),
+            label: 'Road Map',
+          ),
+          BottomNavigationBarItem(
+            icon: Icon(Icons.history),
+            label: 'History',
+          ),
+          BottomNavigationBarItem(
+            icon: Icon(Icons.speed),
+            label: 'Diagnostics',
+          ),
+        ],
       ),
     );
   }
@@ -1168,6 +1303,17 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                         child: FittedBox(
                           fit: BoxFit.scaleDown,
                           child: _telemetryChip(Icons.speed, ctx.isClosingIn ? "Closing: YES" : "Closing: NO"),
+                        ),
+                      ),
+                    ),
+                    Expanded(
+                      child: Center(
+                        child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: _telemetryChip(
+                            Icons.add_road,
+                            "Road: ${assessment.roadSafetyScore.toStringAsFixed(0)}",
+                          ),
                         ),
                       ),
                     ),

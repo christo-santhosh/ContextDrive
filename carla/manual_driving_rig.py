@@ -25,7 +25,8 @@ import struct
 import queue
 import json
 
-from motion_math import signed_longitudinal_acceleration
+from motion_math import build_telemetry_payload, signed_longitudinal_acceleration
+from carla_sensors import CarlaSensorSuite
 
 import os
 import glob
@@ -535,6 +536,7 @@ def main():
     # ── Ego Vehicle ──
     ego_vehicle, spawned_by_us = get_or_spawn_ego_vehicle(world)
     camera_manager = None
+    sensor_suite = None
 
     try:
         # ── Wait for first simulation tick so ego vehicle is fully initialized ──
@@ -554,6 +556,9 @@ def main():
         scenario_run_id = f"run_{int(time.time())}_{uuid.uuid4().hex[:6]}"
         if args.stream or args.stream_video:
             print(f"[OK] Session Run ID: {scenario_run_id}")
+
+        # ── Optional CARLA IMU / GNSS / Collision Sensor Suite ──
+        sensor_suite = CarlaSensorSuite(ego_vehicle, world) if args.stream else None
 
         # ── Virtual Camera USB Streamer ──
         virtual_camera_streamer = None
@@ -610,28 +615,32 @@ def main():
                                 sim_frame = sequence_counter[0]
 
                             sequence_counter[0] += 1
-                            payload = {
-                                "protocolVersion": 2,
-                                "scenarioRunId": scenario_run_id,
-                                "sequenceNumber": sequence_counter[0],
-                                "simulationTime": round(sim_time, 3),
-                                "simulationFrame": int(sim_frame),
-                                "speed": round(cur_speed, 2),
-                                "speedKmh": round(cur_speed, 2),
-                                "latitude": round(geo.latitude, 6),
-                                "longitude": round(geo.longitude, 6),
-                                "accelX": round(accel.x, 3),
-                                "accelY": round(accel.y, 3),
-                                "accelZ": round(accel.z, 3),
-                                "longitudinalAccelMps2": round(longitudinal_accel, 3) if longitudinal_accel is not None else None,
-                                "scenarioContext": {
-                                    "scenarioId": args.scenario,
-                                    "isRaining": bool(args.rain),
-                                    "speedLimit": args.speed_limit,
-                                    "isNight": bool(args.night),
-                                    "visibilityCategory": args.visibility,
-                                }
-                            }
+                            sensor_snap = sensor_suite.read_snapshot() if sensor_suite else {}
+                            gnss_pos = sensor_snap.get("gnss")
+                            lat = gnss_pos[0] if gnss_pos else geo.latitude
+                            lon = gnss_pos[1] if gnss_pos else geo.longitude
+                            heading_deg = float(transform.rotation.yaw) % 360.0
+                            payload = build_telemetry_payload(
+                                scenario_run_id=scenario_run_id,
+                                sequence_number=sequence_counter[0],
+                                sim_time=sim_time,
+                                sim_frame=int(sim_frame),
+                                speed_kmh=cur_speed,
+                                latitude=lat,
+                                longitude=lon,
+                                accel=(accel.x, accel.y, accel.z),
+                                longitudinal_accel=longitudinal_accel,
+                                scenario_id=args.scenario,
+                                is_raining=bool(args.rain),
+                                speed_limit=args.speed_limit,
+                                is_night=bool(args.night),
+                                visibility_category=args.visibility,
+                                gyro=sensor_snap.get("gyro"),
+                                heading_deg=heading_deg,
+                                gps_accuracy_m=2.5 if gnss_pos else 4.0,
+                                collision_impulse=sensor_snap.get("collision_impulse"),
+                                session_source="carla",
+                            )
                             requests.post(telemetry_url, json=payload, timeout=0.1)
                     except Exception:
                         pass
@@ -774,6 +783,8 @@ def main():
             stream_active[0] = False
         if virtual_camera_streamer:
             virtual_camera_streamer.destroy()
+        if sensor_suite:
+            sensor_suite.destroy()
         if camera_manager:
             camera_manager.destroy()
         if spawned_by_us:

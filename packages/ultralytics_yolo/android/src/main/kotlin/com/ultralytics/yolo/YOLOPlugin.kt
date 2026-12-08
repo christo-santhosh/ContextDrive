@@ -241,17 +241,22 @@ class YOLOPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandler
                 "y1_norm" to box.xywh.top / imageHeight,
                 "x2_norm" to box.xywh.right / imageWidth,
                 "y2_norm" to box.xywh.bottom / imageHeight,
+                "classIndex" to box.index,
                 "class" to box.cls,
                 "className" to box.cls, // Add className for compatibility with YOLOResult
                 "confidence" to box.conf
               )
             }
             
-            // Include image size in response
+            // Include image size and runtime performance telemetry in response
             response["imageSize"] = mapOf(
               "width" to imageWidth.toInt(),
               "height" to imageHeight.toInt()
             )
+            response["accelerator"] = yoloResult.accelerator ?: "CPU"
+            response["inferenceMs"] = yoloResult.inferenceMs
+            response["processingTimeMs"] = yoloResult.speed
+            yoloResult.fps?.let { response["fps"] = it }
             
             // Get instance to check task type
             val yolo = instanceManager.getInstance(instanceId)

@@ -24,6 +24,13 @@ class CarlaTelemetry {
   final double accelX;
   final double accelY;
   final double accelZ;
+  final double? gyroX;
+  final double? gyroY;
+  final double? gyroZ;
+  final double? headingDeg;
+  final double? gpsAccuracyM;
+  final double? collisionImpulse;
+  final String sessionSource; // 'carla' or 'replay'
   /// Direction-of-travel projected acceleration in m/s². It is optional for
   /// legacy senders, and positive means acceleration in travel direction.
   final double? longitudinalAcceleration;
@@ -46,6 +53,13 @@ class CarlaTelemetry {
     required this.accelX,
     required this.accelY,
     required this.accelZ,
+    this.gyroX,
+    this.gyroY,
+    this.gyroZ,
+    this.headingDeg,
+    this.gpsAccuracyM,
+    this.collisionImpulse,
+    this.sessionSource = 'carla',
     this.longitudinalAcceleration,
     this.speedLimit,
     this.isRaining,
@@ -58,6 +72,11 @@ class CarlaTelemetry {
   /// Invariant Euclidean magnitude of the actor acceleration vector
   double get accelMagnitude =>
       sqrt(accelX * accelX + accelY * accelY + accelZ * accelZ);
+
+  double get gyroMagnitude =>
+      gyroX != null && gyroY != null && gyroZ != null
+          ? sqrt(gyroX! * gyroX! + gyroY! * gyroY! + gyroZ! * gyroZ!)
+          : 0.0;
 
   bool get isStale =>
       DateTime.now().difference(receivedAt).inMilliseconds > 1000;
@@ -265,6 +284,13 @@ class CarlaDemoService extends ChangeNotifier {
     final ax = (data['accelX'] as num?)?.toDouble() ?? 0.0;
     final ay = (data['accelY'] as num?)?.toDouble() ?? 0.0;
     final az = (data['accelZ'] as num?)?.toDouble() ?? 0.0;
+    final gx = (data['gyroX'] as num?)?.toDouble();
+    final gy = (data['gyroY'] as num?)?.toDouble();
+    final gz = (data['gyroZ'] as num?)?.toDouble();
+    final headingDeg = (data['headingDeg'] as num?)?.toDouble();
+    final gpsAccM = (data['gpsAccuracyM'] as num?)?.toDouble();
+    final collisionImpulse = (data['collisionImpulse'] as num?)?.toDouble();
+    final sessionSource = (data['sessionSource'] as String?) ?? 'carla';
     final longitudinalAcceleration =
         (data['longitudinalAccelMps2'] as num?)?.toDouble();
 
@@ -294,6 +320,13 @@ class CarlaDemoService extends ChangeNotifier {
       accelX: ax,
       accelY: ay,
       accelZ: az,
+      gyroX: gx,
+      gyroY: gy,
+      gyroZ: gz,
+      headingDeg: headingDeg,
+      gpsAccuracyM: gpsAccM,
+      collisionImpulse: collisionImpulse,
+      sessionSource: sessionSource,
       longitudinalAcceleration: longitudinalAcceleration,
       speedLimit: speedLimit,
       isRaining: isRaining,

@@ -219,5 +219,68 @@ void main() {
       expect(find.text('Closing: NO'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
+
+    testWidgets('5-Tab navigation renders Dashboard, Offline Road Map, History & Diagnostics cleanly',
+        (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1080, 2400);
+      tester.view.devicePixelRatio = 3.0;
+      addTearDown(tester.view.resetPhysicalSize);
+
+      final gpsService = GpsService();
+      final weatherService = MockWeatherService(null);
+      final timeService = TimeContextService();
+      final carlaService = CarlaDemoService();
+      final riskManager = RiskManager(gpsService, weatherService, timeService, carlaService)
+        ..persistenceEnabled = false;
+      final appState = AppStateModel()..setState(AppState.ready);
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            Provider<GpsService>.value(value: gpsService),
+            Provider<WeatherService>.value(value: weatherService),
+            Provider<TimeContextService>.value(value: timeService),
+            ChangeNotifierProvider<CarlaDemoService>.value(value: carlaService),
+            ChangeNotifierProvider<CarlaCameraStreamService>(create: (_) => CarlaCameraStreamService()),
+            ChangeNotifierProvider<RiskManager>.value(value: riskManager),
+            ChangeNotifierProvider<AppStateModel>.value(value: appState),
+          ],
+          child: const MaterialApp(
+            home: HomeScreen(enableMapNetworkTiles: false),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // Switch to Tab 1: Dashboard
+      await tester.tap(find.text('Dashboard'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 150));
+      expect(find.text('Traffic Risk'), findsOneWidget);
+      expect(find.text('Road Safety'), findsOneWidget);
+      await tester.scrollUntilVisible(find.text('Calibrate Mount'), 200.0);
+      expect(find.text('Calibrate Mount'), findsOneWidget);
+
+      // Switch to Tab 2: Road Map
+      await tester.tap(find.text('Road Map'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 150));
+      expect(find.text('Compare Routes'), findsOneWidget);
+
+      // Switch to Tab 3: History
+      await tester.tap(find.text('History'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 150));
+      expect(find.text('Export CSV'), findsOneWidget);
+      expect(find.text('Export JSON'), findsOneWidget);
+
+      // Switch to Tab 4: Diagnostics
+      await tester.tap(find.text('Diagnostics'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 150));
+      expect(find.text('Dual-Model Inference Scheduler'), findsOneWidget);
+      expect(find.text('TempoRisk Memory & Tracking State'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
   });
 }

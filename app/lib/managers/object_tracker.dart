@@ -7,39 +7,45 @@ class ObjectTracker {
   int _nextTrackId = 1;
   final List<TrackedObject> _tracks = [];
 
-  // MVP tracking thresholds
-  final double iouThreshold = 0.3;
-  final int maxMissedFrames = 5;
+  final double iouThreshold;
+  final int maxMissedFrames;
   static const maxTrackAge = Duration(milliseconds: 900);
 
-  List<TrackedObject> updateTracks(List<DetectedObject> detections, {DateTime? observationTime}) {
+  ObjectTracker({
+    this.iouThreshold = 0.3,
+    this.maxMissedFrames = 5,
+  });
+
+  List<TrackedObject> get activeTracks => List.unmodifiable(_tracks);
+
+  List<TrackedObject> updateTracks(
+    List<DetectedObject> detections, {
+    DateTime? observationTime,
+  }) {
     final now = observationTime ?? DateTime.now();
     expireStale(now);
 
-    // 1. Predict (none for MVP, just assume stationary for 1 frame)
-    
-    // 2. Match detections to existing tracks using IoU
-    List<bool> matchedDetections = List.filled(detections.length, false);
-    
-    for (var track in _tracks) {
-      // A normal IoU match is preferred.  The small fallback score allows a
-      // smoothly expanding lead-vehicle box to retain its identity when its
-      // overlap with the *smoothed* previous box drops below the IoU limit.
-      // It is deliberately bounded by label, centre movement and area ratio.
+    final matchedDetections = List.filled(detections.length, false);
+
+    // Prefer longest-lived tracks first during greedy IoU matching
+    final orderedTracks = List<TrackedObject>.from(_tracks)
+      ..sort((a, b) => b.visibleFrames.compareTo(a.visibleFrames));
+
+    for (final track in orderedTracks) {
       double bestScore = -1.0;
       int bestDetectionIdx = -1;
 
       for (int i = 0; i < detections.length; i++) {
         if (matchedDetections[i]) continue;
-        if (detections[i].type != track.type) continue; // Only match same type
-        if (detections[i].label != track.label) continue; // Only match same class (e.g. car -> car)
+        if (detections[i].type != track.type) continue;
+        // Use normalized tracking group (so `car` <-> `truck` maintains ID).
+        if (detections[i].trackingGroup != track.trackingGroup) continue;
 
         final iou = _calculateIoU(track.smoothedBox, detections[i].boundingBox);
         final isIoUMatch = iou > iouThreshold;
         final isApproachMatch = _isPlausibleApproachMatch(track, detections[i]);
         if (!isIoUMatch && !isApproachMatch) continue;
 
-        // Never let an approach fallback beat a real IoU match.
         final score = isIoUMatch ? iou + 1.0 : iou;
         if (score > bestScore) {
           bestScore = score;
@@ -48,22 +54,20 @@ class ObjectTracker {
       }
 
       if (bestDetectionIdx != -1) {
-        // Update track
         track.updateWithDetection(detections[bestDetectionIdx], now);
         matchedDetections[bestDetectionIdx] = true;
       } else {
-        // Track missed
         track.framesMissed++;
       }
     }
 
-    // 3. Create new tracks for unmatched detections
     for (int i = 0; i < detections.length; i++) {
       if (!matchedDetections[i]) {
         _tracks.add(TrackedObject(
           trackId: _nextTrackId++,
           type: detections[i].type,
           label: detections[i].label,
+          trackingGroup: detections[i].trackingGroup,
           smoothedBox: detections[i].boundingBox,
           confidence: detections[i].confidence,
           lastSeen: now,
@@ -71,20 +75,19 @@ class ObjectTracker {
       }
     }
 
-    // 4. Remove stale tracks
     _tracks.removeWhere((t) => t.framesMissed >= maxMissedFrames);
-
     return _tracks;
   }
 
-  /// Expires tracks by wall-clock age as well as missed inference frames. This
-  /// prevents a frozen camera stream from leaving a stale visual hazard active.
+  /// Expires tracks by wall-clock age as well as missed inference frames.
   void expireStale(DateTime now) {
     _tracks.removeWhere((track) => now.difference(track.lastSeen) > maxTrackAge);
   }
 
   bool _isPlausibleApproachMatch(TrackedObject track, DetectedObject detection) {
-    if (track.label != detection.label || track.type != detection.type) return false;
+    if (track.trackingGroup != detection.trackingGroup || track.type != detection.type) {
+      return false;
+    }
     final oldArea = track.area;
     final newArea = detection.boundingBox.width * detection.boundingBox.height;
     if (oldArea <= 0 || newArea <= 0) return false;
@@ -96,17 +99,17 @@ class ObjectTracker {
   }
 
   double _calculateIoU(Rect boxA, Rect boxB) {
-    double xA = max(boxA.left, boxB.left);
-    double yA = max(boxA.top, boxB.top);
-    double xB = min(boxA.right, boxB.right);
-    double yB = min(boxA.bottom, boxB.bottom);
+    final xA = max(boxA.left, boxB.left);
+    final yA = max(boxA.top, boxB.top);
+    final xB = min(boxA.right, boxB.right);
+    final yB = min(boxA.bottom, boxB.bottom);
 
-    double intersectionArea = max(0.0, xB - xA) * max(0.0, yB - yA);
-    double boxAArea = boxA.width * boxA.height;
-    double boxBArea = boxB.width * boxB.height;
-
-    double iou = intersectionArea / (boxAArea + boxBArea - intersectionArea);
-    return iou;
+    final intersectionArea = max(0.0, xB - xA) * max(0.0, yB - yA);
+    final boxAArea = boxA.width * boxA.height;
+    final boxBArea = boxB.width * boxB.height;
+    final union = boxAArea + boxBArea - intersectionArea;
+    if (union <= 0) return 0.0;
+    return intersectionArea / union;
   }
 
   void reset() {

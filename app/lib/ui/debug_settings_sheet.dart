@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../managers/risk_manager.dart';
+import '../models/context_vector.dart';
 import '../services/carla_demo_service.dart';
 import '../services/carla_camera_stream_service.dart';
 import '../services/weather_service.dart';
@@ -19,22 +20,43 @@ class _DebugSettingsSheetState extends State<DebugSettingsSheet> {
   bool? _isErratic;
   int? _speedLimit;
   bool _isRefreshingWeather = false;
+  late final TextEditingController _weatherKeyCtrl;
+  late final TextEditingController _supabaseUrlCtrl;
+  late final TextEditingController _supabaseKeyCtrl;
 
   @override
   void initState() {
     super.initState();
     final riskManager = context.read<RiskManager>();
+    final weatherService = context.read<WeatherService>();
     _speed = riskManager.overrideSpeed;
     _isRaining = riskManager.overrideIsRaining;
     _isNight = riskManager.overrideIsNight;
     _isErratic = riskManager.overrideIsErratic;
     _speedLimit = riskManager.overrideSpeedLimit ?? riskManager.configuredSpeedLimit;
+    _weatherKeyCtrl = TextEditingController(
+      text: weatherService.isConfigured ? '(configured)' : '',
+    );
+    _supabaseUrlCtrl = TextEditingController(
+      text: riskManager.cloudSyncService.supabaseUrl,
+    );
+    _supabaseKeyCtrl = TextEditingController(
+      text: riskManager.cloudSyncService.supabaseAnonKey,
+    );
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted && riskManager.liveWeather == null) {
         riskManager.refreshLiveWeather();
       }
     });
+  }
+
+  @override
+  void dispose() {
+    _weatherKeyCtrl.dispose();
+    _supabaseUrlCtrl.dispose();
+    _supabaseKeyCtrl.dispose();
+    super.dispose();
   }
 
   void _applySettings() {
@@ -80,6 +102,10 @@ class _DebugSettingsSheetState extends State<DebugSettingsSheet> {
 
             // ── CARLA Demo Mode Section ──
             _buildCarlaSection(),
+            const Divider(color: Colors.white24, height: 28),
+
+            // ── ContextDrive 2.0 Mode, IMU Calibration & API Keys ──
+            _buildContextDrive2ConfigSection(),
             const Divider(color: Colors.white24, height: 28),
 
             // ── Manual Override Section ──
@@ -229,87 +255,63 @@ class _DebugSettingsSheetState extends State<DebugSettingsSheet> {
             
             // Weather Override
             const Text('Weather Override', style: TextStyle(color: Colors.white70)),
-            Row(
-              children: [
-                Radio<bool?>(
-                  value: null,
-                  groupValue: _isRaining,
-                  onChanged: (val) => setState(() => _isRaining = val),
-                ),
-                const Text('Live', style: TextStyle(color: Colors.white)),
-                const SizedBox(width: 16),
-                Radio<bool?>(
-                  value: false,
-                  groupValue: _isRaining,
-                  onChanged: (val) => setState(() => _isRaining = val),
-                ),
-                const Text('Clear', style: TextStyle(color: Colors.white)),
-                const SizedBox(width: 16),
-                Radio<bool?>(
-                  value: true,
-                  groupValue: _isRaining,
-                  onChanged: (val) => setState(() => _isRaining = val),
-                ),
-                const Text('Raining', style: TextStyle(color: Colors.white)),
-              ],
+            RadioGroup<bool?>(
+              groupValue: _isRaining,
+              onChanged: (val) => setState(() => _isRaining = val),
+              child: const Row(
+                children: [
+                  Radio<bool?>(value: null),
+                  Text('Live', style: TextStyle(color: Colors.white)),
+                  SizedBox(width: 16),
+                  Radio<bool?>(value: false),
+                  Text('Clear', style: TextStyle(color: Colors.white)),
+                  SizedBox(width: 16),
+                  Radio<bool?>(value: true),
+                  Text('Raining', style: TextStyle(color: Colors.white)),
+                ],
+              ),
             ),
-            
+
             const SizedBox(height: 16),
-            
+
             // Time Override
             const Text('Time Override', style: TextStyle(color: Colors.white70)),
-            Row(
-              children: [
-                Radio<bool?>(
-                  value: null,
-                  groupValue: _isNight,
-                  onChanged: (val) => setState(() => _isNight = val),
-                ),
-                const Text('Live', style: TextStyle(color: Colors.white)),
-                const SizedBox(width: 16),
-                Radio<bool?>(
-                  value: false,
-                  groupValue: _isNight,
-                  onChanged: (val) => setState(() => _isNight = val),
-                ),
-                const Text('Day', style: TextStyle(color: Colors.white)),
-                const SizedBox(width: 16),
-                Radio<bool?>(
-                  value: true,
-                  groupValue: _isNight,
-                  onChanged: (val) => setState(() => _isNight = val),
-                ),
-                const Text('Night', style: TextStyle(color: Colors.white)),
-              ],
+            RadioGroup<bool?>(
+              groupValue: _isNight,
+              onChanged: (val) => setState(() => _isNight = val),
+              child: const Row(
+                children: [
+                  Radio<bool?>(value: null),
+                  Text('Live', style: TextStyle(color: Colors.white)),
+                  SizedBox(width: 16),
+                  Radio<bool?>(value: false),
+                  Text('Day', style: TextStyle(color: Colors.white)),
+                  SizedBox(width: 16),
+                  Radio<bool?>(value: true),
+                  Text('Night', style: TextStyle(color: Colors.white)),
+                ],
+              ),
             ),
 
             const SizedBox(height: 16),
 
             // This is explicitly a simulator input, not physical IMU evidence.
             const Text('Hard-braking simulation (debug only)', style: TextStyle(color: Colors.white70)),
-            Row(
-              children: [
-                Radio<bool?>(
-                  value: null,
-                  groupValue: _isErratic,
-                  onChanged: (val) => setState(() => _isErratic = val),
-                ),
-                const Text('Live', style: TextStyle(color: Colors.white)),
-                const SizedBox(width: 16),
-                Radio<bool?>(
-                  value: false,
-                  groupValue: _isErratic,
-                  onChanged: (val) => setState(() => _isErratic = val),
-                ),
-                const Text('Normal', style: TextStyle(color: Colors.white)),
-                const SizedBox(width: 16),
-                Radio<bool?>(
-                  value: true,
-                  groupValue: _isErratic,
-                  onChanged: (val) => setState(() => _isErratic = val),
-                ),
-                const Text('Hard braking', style: TextStyle(color: Colors.redAccent)),
-              ],
+            RadioGroup<bool?>(
+              groupValue: _isErratic,
+              onChanged: (val) => setState(() => _isErratic = val),
+              child: const Row(
+                children: [
+                  Radio<bool?>(value: null),
+                  Text('Live', style: TextStyle(color: Colors.white)),
+                  SizedBox(width: 16),
+                  Radio<bool?>(value: false),
+                  Text('Normal', style: TextStyle(color: Colors.white)),
+                  SizedBox(width: 16),
+                  Radio<bool?>(value: true),
+                  Text('Hard braking', style: TextStyle(color: Colors.redAccent)),
+                ],
+              ),
             ),
             
             const SizedBox(height: 32),
@@ -356,7 +358,7 @@ class _DebugSettingsSheetState extends State<DebugSettingsSheet> {
                 ),
                 Switch(
                   value: carlaService.isRunning,
-                  activeColor: Colors.greenAccent,
+                  activeThumbColor: Colors.greenAccent,
                   onChanged: (enabled) async {
                     if (enabled) {
                       await carlaService.start();
@@ -482,7 +484,7 @@ class _DebugSettingsSheetState extends State<DebugSettingsSheet> {
                           ),
                           Switch(
                             value: videoService.isRunning,
-                            activeColor: Colors.cyanAccent,
+                            activeThumbColor: Colors.cyanAccent,
                             onChanged: (enabled) async {
                               if (enabled) {
                                 await videoService.start();
@@ -528,6 +530,114 @@ class _DebugSettingsSheetState extends State<DebugSettingsSheet> {
                   ),
                 );
               },
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildContextDrive2ConfigSection() {
+    return Consumer2<RiskManager, WeatherService>(
+      builder: (context, rm, weatherService, _) {
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Text(
+              'ContextDrive 2.0 Engine & Credentials',
+              style: TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.bold),
+            ),
+            const SizedBox(height: 10),
+            SegmentedButton<EvaluationMode>(
+              segments: const [
+                ButtonSegment(
+                  value: EvaluationMode.contextDriveBaseline,
+                  label: Text('Baseline A', style: TextStyle(fontSize: 11)),
+                ),
+                ButtonSegment(
+                  value: EvaluationMode.paperBaselines,
+                  label: Text('Baseline B', style: TextStyle(fontSize: 11)),
+                ),
+                ButtonSegment(
+                  value: EvaluationMode.contextDrive2,
+                  label: Text('CD 2.0', style: TextStyle(fontSize: 11)),
+                ),
+              ],
+              selected: {rm.evaluationMode},
+              onSelectionChanged: (sel) {
+                if (sel.isNotEmpty) rm.evaluationMode = sel.first;
+              },
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: () => rm.imuService.startCalibration(),
+                    icon: const Icon(Icons.explore, size: 16),
+                    label: Text(
+                      'Calibrate IMU (${rm.latestSensorSnapshot.calibrationState.name})',
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                IconButton(
+                  tooltip: 'Reset IMU Calibration',
+                  onPressed: () => rm.imuService.resetCalibration(),
+                  icon: const Icon(Icons.refresh, color: Colors.white54),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _weatherKeyCtrl,
+              style: const TextStyle(color: Colors.white, fontSize: 12),
+              decoration: const InputDecoration(
+                labelText: 'OpenWeather API Key (runtime optional)',
+                labelStyle: TextStyle(color: Colors.white54, fontSize: 12),
+                isDense: true,
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: _supabaseUrlCtrl,
+              style: const TextStyle(color: Colors.white, fontSize: 12),
+              decoration: const InputDecoration(
+                labelText: 'Supabase URL (runtime optional)',
+                labelStyle: TextStyle(color: Colors.white54, fontSize: 12),
+                isDense: true,
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: _supabaseKeyCtrl,
+              style: const TextStyle(color: Colors.white, fontSize: 12),
+              decoration: const InputDecoration(
+                labelText: 'Supabase Anon Key (runtime optional)',
+                labelStyle: TextStyle(color: Colors.white54, fontSize: 12),
+                isDense: true,
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 8),
+            OutlinedButton(
+              onPressed: () {
+                final wk = _weatherKeyCtrl.text.trim();
+                if (wk.isNotEmpty && wk != '(configured)') {
+                  weatherService.setRuntimeApiKey(wk);
+                }
+                rm.cloudSyncService.configure(
+                  url: _supabaseUrlCtrl.text.trim(),
+                  anonKey: _supabaseKeyCtrl.text.trim(),
+                );
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text('Runtime credentials updated in memory.')),
+                );
+              },
+              child: const Text('Save Runtime API Credentials'),
             ),
           ],
         );

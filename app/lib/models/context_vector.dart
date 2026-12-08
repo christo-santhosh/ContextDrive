@@ -1,3 +1,7 @@
+import '../engine/roadguard_risk_engine.dart';
+import '../engine/temporal_risk_memory.dart';
+import '../services/imu_service.dart';
+
 /// The observed environmental category. `unknown` is deliberately distinct
 /// from clear weather: a missing provider response must never imply good
 /// conditions.
@@ -19,6 +23,13 @@ enum RiskLevel { low, moderate, high, critical }
 /// visible even when this is limited.
 enum AssessmentDataQuality { good, limited, stale }
 
+/// Distinguishes research baselines from the proposed ContextDrive 2.0 engine.
+enum EvaluationMode {
+  contextDriveBaseline, // Baseline A: ContextDrive v5.1
+  paperBaselines,       // Baseline B: TempoRisk + RoadGuard exact paper baselines
+  contextDrive2,        // Proposed Unified ContextDrive 2.0
+}
+
 class ContextVector {
   final double? currentSpeed;
   final int? currentSpeedLimit;
@@ -28,12 +39,12 @@ class ContextVector {
   final bool isWeatherAvailable;
   final VisibilityAssessment visibilityAssessment;
   final int nearbyVehicles;
+  final int nearbyVrus;
   /// Visual proxy derived from a tracked bounding-box area, not metres.
   final double closestVehicleDistance;
   final bool isClosingIn;
   /// A short-horizon image-space trend: a tracked box is consistently growing
-  /// while still outside the existing near/very-near categories. This is not
-  /// a distance, TTC, or collision-probability estimate.
+  /// while still outside the existing near/very-near categories.
   final bool isVisualApproachDeveloping;
   final double? closestVehicleArea;
   final double? visualGrowthPerSecond;
@@ -47,6 +58,12 @@ class ContextVector {
   final String? weatherQualityReason;
   final String? timeQualityReason;
 
+  // ContextDrive 2.0 unified domain inputs
+  final TemporalRiskAssessment? tempoRisk;
+  final RoadHazardAssessment? roadHazard;
+  final SensorAnalyticsSnapshot? sensorAnalytics;
+  final EvaluationMode evaluationMode;
+
   ContextVector({
     required this.currentSpeed,
     required this.currentSpeedLimit,
@@ -55,6 +72,7 @@ class ContextVector {
     required this.visibilityMeters,
     required this.isWeatherAvailable,
     required this.nearbyVehicles,
+    this.nearbyVrus = 0,
     required this.closestVehicleDistance,
     required this.isClosingIn,
     this.isVisualApproachDeveloping = false,
@@ -67,6 +85,10 @@ class ContextVector {
     this.speedQualityReason,
     this.weatherQualityReason,
     this.timeQualityReason,
+    this.tempoRisk,
+    this.roadHazard,
+    this.sensorAnalytics,
+    this.evaluationMode = EvaluationMode.contextDrive2,
     VisibilityAssessment? visibilityAssessment,
   }) : visibilityAssessment = visibilityAssessment ??
             calculateVisibility(
@@ -95,8 +117,7 @@ class ContextVector {
   }
 }
 
-/// Centralised, provisional deterministic rule limits. They are not claimed
-/// to be calibrated road-safety or collision metrics.
+/// Centralised deterministic rule limits.
 abstract final class RiskThresholds {
   static const double veryNearVisualProxy = 0.10;
   static const double nearVisualProxy = 0.30;
@@ -122,10 +143,18 @@ class MotionClassifier {
   }
 }
 
-/// A structured output that keeps hazard, input quality and environmental
-/// guidance separate for the HUD and voice-alert lifecycle.
+/// Unified structured output keeping traffic risk, road-surface risk,
+/// motion assessment, input quality, and environmental guidance independent.
 class RiskAssessment {
   final RiskLevel level;
+  final RiskLevel trafficRiskLevel;
+  final RiskLevel roadRiskLevel;
+  final double trafficRiskScore;       // [0..1] TempoRisk score (or proxy)
+  final double roadSafetyScore;        // 0..100 RoadGuard-compatible safety score (higher = safer)
+  final double roadBaselineSafetyScore;// 0..100 exact RoadGuard 70:30 baseline score
+  final String roadSafetyCategory;     // Safe / Moderate / Risky / High Risk / Extreme Risk
+  final String trafficSummary;
+  final String roadSummary;
   final AssessmentDataQuality dataQualityStatus;
   final String whatHappened;
   final String whyExplanation;
@@ -142,6 +171,14 @@ class RiskAssessment {
 
   const RiskAssessment({
     required this.level,
+    this.trafficRiskLevel = RiskLevel.low,
+    this.roadRiskLevel = RiskLevel.low,
+    this.trafficRiskScore = 0.0,
+    this.roadSafetyScore = 100.0,
+    this.roadBaselineSafetyScore = 100.0,
+    this.roadSafetyCategory = 'Safe',
+    this.trafficSummary = 'No traffic collision threat active.',
+    this.roadSummary = 'No road-surface hazard active.',
     required this.dataQualityStatus,
     required this.whatHappened,
     required this.whyExplanation,
@@ -157,12 +194,19 @@ class RiskAssessment {
     this.isStale = false,
   });
 
-  /// Compatibility alias used by the existing HUD and event history.
   String get howExplanation => whatHappened;
   bool get hasHazard => level != RiskLevel.low;
 
   RiskAssessment copyWith({
     RiskLevel? level,
+    RiskLevel? trafficRiskLevel,
+    RiskLevel? roadRiskLevel,
+    double? trafficRiskScore,
+    double? roadSafetyScore,
+    double? roadBaselineSafetyScore,
+    String? roadSafetyCategory,
+    String? trafficSummary,
+    String? roadSummary,
     AssessmentDataQuality? dataQualityStatus,
     String? whatHappened,
     String? whyExplanation,
@@ -178,6 +222,14 @@ class RiskAssessment {
     bool? isStale,
   }) => RiskAssessment(
     level: level ?? this.level,
+    trafficRiskLevel: trafficRiskLevel ?? this.trafficRiskLevel,
+    roadRiskLevel: roadRiskLevel ?? this.roadRiskLevel,
+    trafficRiskScore: trafficRiskScore ?? this.trafficRiskScore,
+    roadSafetyScore: roadSafetyScore ?? this.roadSafetyScore,
+    roadBaselineSafetyScore: roadBaselineSafetyScore ?? this.roadBaselineSafetyScore,
+    roadSafetyCategory: roadSafetyCategory ?? this.roadSafetyCategory,
+    trafficSummary: trafficSummary ?? this.trafficSummary,
+    roadSummary: roadSummary ?? this.roadSummary,
     dataQualityStatus: dataQualityStatus ?? this.dataQualityStatus,
     whatHappened: whatHappened ?? this.whatHappened,
     whyExplanation: whyExplanation ?? this.whyExplanation,

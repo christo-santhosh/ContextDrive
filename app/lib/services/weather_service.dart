@@ -42,17 +42,22 @@ class WeatherCondition {
 class WeatherService {
   static const _refreshInterval = Duration(minutes: 15);
   static const _retryInterval = Duration(minutes: 5);
-  final String _apiKey = const String.fromEnvironment(
+  final String _envApiKey = const String.fromEnvironment(
     'WEATHER_API_KEY',
-    defaultValue: '80d1a427277577b25e9c3d9e0412ee41',
+    defaultValue: '',
   );
+  String _runtimeApiKey = '';
   WeatherCondition? _cachedWeather;
   DateTime? _nextRetryAt;
   Future<WeatherCondition>? _activeRequest;
   String? lastError;
 
+  String get _apiKey => _runtimeApiKey.isNotEmpty ? _runtimeApiKey : _envApiKey;
   bool get isConfigured => _apiKey.isNotEmpty;
   String get apiKey => _apiKey;
+  void setRuntimeApiKey(String key) {
+    _runtimeApiKey = key.trim();
+  }
   WeatherCondition? get currentWeather => _cachedWeather;
 
   Future<WeatherCondition> getWeather(double latitude, double longitude, {bool forceRefresh = false}) {
