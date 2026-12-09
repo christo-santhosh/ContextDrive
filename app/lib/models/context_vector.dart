@@ -160,6 +160,7 @@ class RiskAssessment {
   final String whyExplanation;
   final String recommendation;
   final String primaryReason;
+  final String primaryDomain;
   final List<String> evidenceReasons;
   final List<String> contextModifiers;
   final List<String> dataQuality;
@@ -184,6 +185,7 @@ class RiskAssessment {
     required this.whyExplanation,
     required this.recommendation,
     this.primaryReason = '',
+    this.primaryDomain = '',
     this.evidenceReasons = const [],
     this.contextModifiers = const [],
     this.dataQuality = const [],
@@ -212,6 +214,7 @@ class RiskAssessment {
     String? whyExplanation,
     String? recommendation,
     String? primaryReason,
+    String? primaryDomain,
     List<String>? evidenceReasons,
     List<String>? contextModifiers,
     List<String>? dataQuality,
@@ -235,6 +238,7 @@ class RiskAssessment {
     whyExplanation: whyExplanation ?? this.whyExplanation,
     recommendation: recommendation ?? this.recommendation,
     primaryReason: primaryReason ?? this.primaryReason,
+    primaryDomain: primaryDomain ?? this.primaryDomain,
     evidenceReasons: evidenceReasons ?? this.evidenceReasons,
     contextModifiers: contextModifiers ?? this.contextModifiers,
     dataQuality: dataQuality ?? this.dataQuality,

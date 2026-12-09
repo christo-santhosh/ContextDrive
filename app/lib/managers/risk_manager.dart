@@ -241,9 +241,14 @@ class RiskManager extends ChangeNotifier {
   MotionClassification _stableMotion = MotionClassification.unknown;
   DateTime? _motionCandidateSince;
   RiskLevel? _pendingLevel;
+  String? _pendingDomain;
   String? _pendingReason;
   DateTime? _pendingSince;
   DateTime? _cooldownUntil;
+  DateTime? _activeDwellUntil;
+  double _activePeakTrafficScore = 0.0;
+  DateTime? _clearGraceSince;
+  int _clearGraceFrames = 0;
 
   RiskLevel? get pendingLevel => _pendingLevel;
   String? get pendingReason => _pendingReason;
@@ -272,9 +277,14 @@ class RiskManager extends ChangeNotifier {
     _wasCarlaRunning = _carlaDemoService.isRunning;
     _sessionToken++;
     _pendingLevel = null;
+    _pendingDomain = null;
     _pendingReason = null;
     _pendingSince = null;
     _cooldownUntil = null;
+    _activeDwellUntil = null;
+    _activePeakTrafficScore = 0.0;
+    _clearGraceSince = null;
+    _clearGraceFrames = 0;
     _carlaPreviousSpeed = null;
     _carlaSpeedVariationKmh = 0.0;
     _resetMotion();
@@ -585,6 +595,14 @@ class RiskManager extends ChangeNotifier {
     _lastVisualSequence = null;
     _lastVisualSimulationTime = null;
     _lastVisualFrameAge = null;
+    _pendingLevel = null;
+    _pendingDomain = null;
+    _pendingReason = null;
+    _pendingSince = null;
+    _activeDwellUntil = null;
+    _activePeakTrafficScore = 0.0;
+    _clearGraceSince = null;
+    _clearGraceFrames = 0;
     notifyListeners();
   }
 
@@ -983,7 +1001,115 @@ class RiskManager extends ChangeNotifier {
     _motionCandidateSince = null;
   }
 
+  @visibleForTesting
+  void processAssessmentForTesting(RiskAssessment next, {DateTime? now}) {
+    _applyAssessment(next, now ?? DateTime.now());
+  }
+
   void _applyAssessment(RiskAssessment next, DateTime now) {
+    if (_evaluationMode != EvaluationMode.contextDrive2) {
+      _applyBaselineAssessment(next, now);
+      return;
+    }
+
+    if (!next.hasHazard) {
+      _pendingLevel = null;
+      _pendingDomain = null;
+      _pendingReason = null;
+      _pendingSince = null;
+
+      if (_currentAssessment.hasHazard) {
+        if (_clearGraceSince == null) {
+          _clearGraceSince = now;
+          _clearGraceFrames = 1;
+        } else {
+          _clearGraceFrames++;
+        }
+
+        final dwellElapsed =
+            _activeDwellUntil == null || !now.isBefore(_activeDwellUntil!);
+        final cooldownElapsed =
+            _cooldownUntil == null || now.isAfter(_cooldownUntil!);
+        final graceElapsed = _clearGraceFrames >= 2 &&
+            now.difference(_clearGraceSince!) >= const Duration(milliseconds: 900);
+
+        if (dwellElapsed && cooldownElapsed && graceElapsed) {
+          _currentAssessment = next;
+          _activeDwellUntil = null;
+          _activePeakTrafficScore = 0.0;
+          _clearGraceSince = null;
+          _clearGraceFrames = 0;
+          _riskAlertService.clearActiveAlert(preserveCooldown: true);
+        }
+      } else {
+        _currentAssessment = next;
+      }
+      notifyListeners();
+      return;
+    }
+
+    _clearGraceSince = null;
+    _clearGraceFrames = 0;
+
+    final escalated = _currentAssessment.hasHazard &&
+        _riskSeverity(next.level) > _riskSeverity(_currentAssessment.level);
+    final imminentCollisionJump = _currentAssessment.hasHazard &&
+        next.primaryDomain == 'traffic' &&
+        (next.trafficRiskScore >= _activePeakTrafficScore + 0.18 ||
+            (next.trafficRiskScore >= 0.85 && _activePeakTrafficScore < 0.72));
+
+    if (_currentAssessment.hasHazard &&
+        _activeDwellUntil != null &&
+        now.isBefore(_activeDwellUntil!) &&
+        !escalated &&
+        !imminentCollisionJump) {
+      notifyListeners();
+      return;
+    }
+
+    final domainMismatch = _pendingDomain != null &&
+        next.primaryDomain.isNotEmpty &&
+        _pendingDomain != next.primaryDomain;
+    if (_pendingLevel != next.level || domainMismatch) {
+      _pendingLevel = next.level;
+      _pendingDomain = next.primaryDomain;
+      _pendingReason = next.primaryReason;
+      _pendingSince = now;
+      notifyListeners();
+      return;
+    }
+    _pendingDomain ??= next.primaryDomain;
+    _pendingReason = next.primaryReason;
+
+    if (_pendingSince != null &&
+        now.difference(_pendingSince!) >= RiskConfirmationPolicy.delayFor(next)) {
+      final materialChange = !_currentAssessment.hasHazard ||
+          _currentAssessment.level != next.level ||
+          (_currentAssessment.primaryDomain.isNotEmpty &&
+              next.primaryDomain.isNotEmpty &&
+              _currentAssessment.primaryDomain != next.primaryDomain) ||
+          imminentCollisionJump;
+
+      if (materialChange) {
+        _currentAssessment = next.copyWith(
+          raisedAt: now,
+          previousLevel: _currentAssessment.level,
+        );
+        _cooldownUntil = now.add(const Duration(seconds: 3));
+        _activeDwellUntil = now.add(const Duration(milliseconds: 2500));
+        _activePeakTrafficScore = next.trafficRiskScore;
+        _recordAlert(_currentAssessment);
+        _riskAlertService.announce(
+          _currentAssessment,
+          enabled: _voiceAlertsEnabled,
+          nowOverride: now,
+        );
+      }
+    }
+    notifyListeners();
+  }
+
+  void _applyBaselineAssessment(RiskAssessment next, DateTime now) {
     if (!next.hasHazard) {
       _pendingLevel = null;
       _pendingReason = null;
@@ -1013,11 +1139,22 @@ class RiskManager extends ChangeNotifier {
       _cooldownUntil = now.add(const Duration(seconds: 3));
       if (changed) {
         _recordAlert(_currentAssessment);
-        _riskAlertService.announce(_currentAssessment, enabled: _voiceAlertsEnabled);
+        _riskAlertService.announce(
+          _currentAssessment,
+          enabled: _voiceAlertsEnabled,
+          nowOverride: now,
+        );
       }
     }
     notifyListeners();
   }
+
+  int _riskSeverity(RiskLevel level) => switch (level) {
+        RiskLevel.low => 0,
+        RiskLevel.moderate => 1,
+        RiskLevel.high => 2,
+        RiskLevel.critical => 3,
+      };
 
   void _setStaleCarlaAssessment() {
     _lastContextVector = ContextVector(
@@ -1046,8 +1183,13 @@ class RiskManager extends ChangeNotifier {
       dataQuality: ['CARLA telemetry unavailable'],
     );
     _pendingLevel = null;
+    _pendingDomain = null;
     _pendingReason = null;
     _pendingSince = null;
+    _activeDwellUntil = null;
+    _activePeakTrafficScore = 0.0;
+    _clearGraceSince = null;
+    _clearGraceFrames = 0;
     _riskAlertService.clearActiveAlert();
     notifyListeners();
   }

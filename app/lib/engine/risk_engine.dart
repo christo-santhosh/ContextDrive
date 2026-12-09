@@ -101,6 +101,10 @@ class RiskEngine {
         context.closestVehicleDistance <= RiskThresholds.veryNearVisualProxy;
     final near = totalTrafficActors > 0 &&
         context.closestVehicleDistance <= RiskThresholds.nearVisualProxy;
+    final tempo = context.tempoRisk;
+    final tempoActiveInCd2 = context.evaluationMode == EvaluationMode.contextDrive2 &&
+        tempo != null &&
+        (tempo.entities.isNotEmpty || tempo.highestRiskEntity != null);
     final excess = hasSpeed && context.currentSpeedLimit != null
         ? context.currentSpeed! - context.currentSpeedLimit!
         : null;
@@ -127,7 +131,7 @@ class RiskEngine {
         ],
       ));
     }
-    if (veryNear && context.isClosingIn) {
+    if (!tempoActiveInCd2 && veryNear && context.isClosingIn) {
       candidates.add(const _Candidate(
         severity: RiskLevel.high,
         domain: 'traffic',
@@ -184,7 +188,7 @@ class RiskEngine {
         ],
       ));
     }
-    if (context.isVisualApproachDeveloping) {
+    if (!tempoActiveInCd2 && context.isVisualApproachDeveloping) {
       candidates.add(_Candidate(
         severity: RiskLevel.moderate,
         domain: 'traffic',
@@ -201,7 +205,7 @@ class RiskEngine {
         ],
       ));
     }
-    if (near && context.isClosingIn) {
+    if (!tempoActiveInCd2 && near && context.isClosingIn) {
       candidates.add(_Candidate(
         severity: adverse ? RiskLevel.high : RiskLevel.moderate,
         domain: 'traffic',
@@ -218,7 +222,7 @@ class RiskEngine {
           'Bounding-area growth indicates closing',
         ],
       ));
-    } else if (veryNear) {
+    } else if (!tempoActiveInCd2 && veryNear) {
       candidates.add(const _Candidate(
         severity: RiskLevel.moderate,
         domain: 'traffic',
@@ -262,7 +266,6 @@ class RiskEngine {
     // -------------------------------------------------------------------------
     // 2. TempoRisk Temporal Collision Anticipation (ContextDrive 2.0 & Paper B)
     // -------------------------------------------------------------------------
-    final tempo = context.tempoRisk;
     var tempoLevel = RiskLevel.low;
     var tempoScore = 0.0;
     var tempoSummary = 'No temporal collision threat active.';
@@ -334,8 +337,18 @@ class RiskEngine {
       roadLevel = road.roadRiskLevel;
       roadSummary = road.summaryMessage;
 
-      if (road.hasRoadHazard) {
-        final primary = road.primaryHazard;
+      final primaryRoad = road.primaryHazard;
+      final allowInterruptiveRoad =
+          context.evaluationMode != EvaluationMode.contextDrive2 ||
+              road.corroboratedHazard != null ||
+              (primaryRoad != null &&
+                  primaryRoad.hazardClass.isAcuteShockHazard &&
+                  primaryRoad.isConfirmed) ||
+              (primaryRoad == null &&
+                  (roadLevel == RiskLevel.high || roadLevel == RiskLevel.critical));
+
+      if (road.hasRoadHazard && allowInterruptiveRoad) {
+        final primary = primaryRoad;
         final title = primary != null
             ? '${primary.hazardClass.displayName} detected'
             : (road.corroboratedHazard != null
@@ -379,7 +392,14 @@ class RiskEngine {
     // -------------------------------------------------------------------------
     // 5. Sort & Consolidate Independent Domain Results
     // -------------------------------------------------------------------------
-    candidates.sort((a, b) => _severity(b.severity).compareTo(_severity(a.severity)));
+    candidates.sort((a, b) {
+      final sevCmp = _severity(b.severity).compareTo(_severity(a.severity));
+      if (sevCmp != 0) return sevCmp;
+      if (context.evaluationMode == EvaluationMode.contextDrive2) {
+        return _domainPriority(b.domain).compareTo(_domainPriority(a.domain));
+      }
+      return 0;
+    });
 
     final dataStatus = !context.telemetryFresh
         ? AssessmentDataQuality.stale
@@ -398,7 +418,7 @@ class RiskEngine {
         trafficLevel = c.severity;
       }
     }
-    if (tempoScore == 0.0 && near) {
+    if (tempoScore == 0.0 && near && !tempoActiveInCd2) {
       tempoScore = context.isClosingIn ? 0.65 : 0.40;
     }
 
@@ -447,6 +467,7 @@ class RiskEngine {
       whyExplanation: primary.why,
       recommendation: primary.action,
       primaryReason: primary.name,
+      primaryDomain: primary.domain,
       evidenceReasons: candidates.expand((c) => c.evidence).toSet().toList(),
       contextModifiers: modifiers,
       dataQuality: quality,
@@ -467,5 +488,13 @@ class RiskEngine {
         RiskLevel.moderate => 1,
         RiskLevel.high => 2,
         RiskLevel.critical => 3,
+      };
+
+  int _domainPriority(String domain) => switch (domain) {
+        'traffic' => 3,
+        'road' => 2,
+        'motion' => 1,
+        'environment' => 0,
+        _ => 0,
       };
 }

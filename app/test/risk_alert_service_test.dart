@@ -64,4 +64,62 @@ void main() {
 
     expect(spokenMessages, ['Brake smoothly and increase following distance.']);
   });
+
+  test('TTS cooldown blocks equal-severity reason swaps and preserves cooldown across temporary clear',
+      () async {
+    final calls = <String>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
+      const MethodChannel('contextdrive/voice_alerts'),
+      (call) async {
+        calls.add(call.method);
+        return null;
+      },
+    );
+    addTearDown(() => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(const MethodChannel('contextdrive/voice_alerts'), null));
+
+    final service = RiskAlertService();
+    final t0 = DateTime(2026, 12, 8, 10, 0, 0);
+
+    // 1. Initial Moderate warning speaks
+    await service.announce(
+      assessment(RiskLevel.moderate, 'Temporal collision anticipation'),
+      enabled: true,
+      nowOverride: t0,
+    );
+    expect(calls.length, 1);
+
+    // 2. Different primaryReason at SAME Moderate severity inside 12s cooldown -> blocked
+    await service.announce(
+      assessment(RiskLevel.moderate, 'Speed limit exceeded'),
+      enabled: true,
+      nowOverride: t0.add(const Duration(seconds: 2)),
+    );
+    expect(calls.length, 1);
+
+    // 3. Temporary low-risk clearance preserves cooldown timestamp & reference level
+    service.clearActiveAlert(preserveCooldown: true);
+    await service.announce(
+      assessment(RiskLevel.moderate, 'Hard braking'),
+      enabled: true,
+      nowOverride: t0.add(const Duration(seconds: 4)),
+    );
+    expect(calls.length, 1);
+
+    // 4. Genuine severity escalation (Moderate -> High) DOES bypass cooldown
+    await service.announce(
+      assessment(RiskLevel.high, 'Temporal collision anticipation'),
+      enabled: true,
+      nowOverride: t0.add(const Duration(seconds: 5)),
+    );
+    expect(calls.length, 2);
+
+    // 5. After High (6s) cooldown expires naturally, next alert can speak
+    await service.announce(
+      assessment(RiskLevel.high, 'Pothole detected'),
+      enabled: true,
+      nowOverride: t0.add(const Duration(seconds: 12)),
+    );
+    expect(calls.length, 3);
+  });
 }
