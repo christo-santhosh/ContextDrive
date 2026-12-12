@@ -56,6 +56,9 @@ class RoadHazardAssessment {
   final String recommendation;
   final List<String> evidenceReasons;
   final String? sensorQualityNote;
+  /// Separate passive observation explanation for non-interruptive road defects
+  /// (e.g., cracks) surfaced in dashboards and hazard logs without entering active alerts.
+  final AlertExplanation? conditionExplanation;
 
   const RoadHazardAssessment({
     required this.baselineVisualRisk,
@@ -74,6 +77,7 @@ class RoadHazardAssessment {
     required this.recommendation,
     this.evidenceReasons = const [],
     this.sensorQualityNote,
+    this.conditionExplanation,
   });
 
   bool get hasRoadHazard =>
@@ -302,6 +306,7 @@ class RoadGuardRiskEngine {
         .clamp(0.0, 1.0);
 
     final sensorQualityIssues = <String>[];
+    if (!cameraFresh) sensorQualityIssues.add('Road perception unavailable or stale');
     if (!sensorSnapshot.isAccelFresh) sensorQualityIssues.add('Accelerometer unavailable');
     if (!sensorSnapshot.isGyroFresh) sensorQualityIssues.add('Gyroscope unavailable');
     if (sensorSnapshot.calibrationState == MountCalibrationState.unreliable) {
@@ -348,7 +353,33 @@ class RoadGuardRiskEngine {
       sensorSnapshot: sensorSnapshot,
       currentSpeedKmh: currentSpeedKmh,
       adverseWeather: adverseWeather,
+      cameraFresh: cameraFresh,
     );
+
+    AlertExplanation? conditionExplanation;
+    if (primary != null && !primary.hazardClass.isAcuteShockHazard) {
+      final clsLabel = switch (primary.hazardClass) {
+        RoadHazardClass.longitudinalCrack => 'Longitudinal crack',
+        RoadHazardClass.transverseCrack => 'Transverse crack',
+        RoadHazardClass.alligatorCrack => 'Alligator crack',
+        RoadHazardClass.pothole => 'Pothole',
+        RoadHazardClass.speedBreaker => 'Speed breaker',
+      };
+      final cx = primary.smoothedBox.center.dx;
+      final dir = cx < 0.28
+          ? 'front-left'
+          : (cx > 0.72 ? 'front-right' : 'ahead');
+      conditionExplanation = AlertExplanation.passiveRoadCondition(
+        sentenceCaseClass: clsLabel,
+        direction: dir,
+        trackedDuration: primary.lastSeen.isAfter(primary.firstSeen)
+            ? primary.lastSeen.difference(primary.firstSeen)
+            : null,
+        detectionConfidence: primary.confidenceHistory.isNotEmpty
+            ? primary.meanConfidence.clamp(0.0, 1.0)
+            : primary.confidence.clamp(0.0, 1.0),
+      );
+    }
 
     return RoadHazardAssessment(
       baselineVisualRisk: rVis,
@@ -368,6 +399,7 @@ class RoadGuardRiskEngine {
       evidenceReasons: evidence,
       sensorQualityNote:
           sensorQualityIssues.isEmpty ? null : sensorQualityIssues.join(' · '),
+      conditionExplanation: conditionExplanation,
     );
   }
 
@@ -403,6 +435,7 @@ class RoadGuardRiskEngine {
     required SensorAnalyticsSnapshot sensorSnapshot,
     required double? currentSpeedKmh,
     required bool adverseWeather,
+    bool cameraFresh = true,
   }) {
     if (primary != null) {
       final cls = primary.hazardClass;
@@ -457,6 +490,13 @@ class RoadGuardRiskEngine {
       return (
         summary: 'Sharp rotational maneuver detected by gyroscope.',
         recommendation: 'Reduce speed during sharp turns to maintain vehicle stability.',
+      );
+    }
+
+    if (!cameraFresh) {
+      return (
+        summary: 'Road-surface perception unavailable or stale; road status unverified.',
+        recommendation: 'Drive smoothly; automated road-surface scanning is unavailable.',
       );
     }
 

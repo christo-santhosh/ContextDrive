@@ -1,14 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 
 enum CarlaStreamStatus {
   idle,         // Server not started
   listening,    // Server running, waiting for Python sender to connect
   connected,    // Connected and receiving frames
-  stale,        // Connected but no frame received for > 1s
+  stale,        // Connected but no frame received past cameraStaleThreshold
   disconnected, // Socket closed or lost connection
 }
 
@@ -23,6 +22,7 @@ class CarlaVideoFrame {
   final String format;
   final Uint8List imageBytes;
   final DateTime receivedAt;
+  final int sourceGeneration;
 
   CarlaVideoFrame({
     required this.protocolVersion,
@@ -35,27 +35,36 @@ class CarlaVideoFrame {
     required this.format,
     required this.imageBytes,
     required this.receivedAt,
+    this.sourceGeneration = 1,
   });
 
-  bool get isStale =>
-      DateTime.now().difference(receivedAt).inMilliseconds > 1000;
+  int frameAgeMsAt([DateTime? now]) =>
+      ((now ?? DateTime.now()).difference(receivedAt).inMilliseconds).clamp(0, 86400000);
+
+  bool isStaleAt([DateTime? now]) =>
+      (now ?? DateTime.now()).difference(receivedAt) >
+      CarlaCameraStreamService.cameraStaleThreshold;
+
+  bool get isStale => isStaleAt();
 }
 
-/// Lightweight TCP receiver for CARLA virtual camera frames streamed over USB (ADB reverse).
+/// Incremental TCP receiver for CARLA virtual camera frames streamed over USB (ADB reverse).
 ///
-/// Framing specification:
+/// Framing specification (`CDVF` v1):
 /// [0..3]   Magic bytes: 'C', 'D', 'V', 'F' (0x43, 0x44, 0x56, 0x46)
 /// [4..5]   Protocol Version: uint16 big-endian (1)
 /// [6..9]   Meta Length: uint32 big-endian
 /// [10..13] Image Length: uint32 big-endian
 /// [14..14+MetaLength-1] UTF-8 JSON Metadata
-/// [14+MetaLength..14+MetaLength+ImageLength-1] Binary Image Payload (e.g. JPEG)
+/// [14+MetaLength..14+MetaLength+ImageLength-1] Binary Image Payload (JPEG)
 class CarlaCameraStreamService extends ChangeNotifier {
   static const int defaultPort = 8088;
+  static const Duration cameraStaleThreshold = Duration(milliseconds: 1000);
   static const List<int> magicBytes = [0x43, 0x44, 0x56, 0x46]; // "CDVF"
   static const int headerSize = 14;
   static const int maxMetaSize = 65536; // 64 KB
-  static const int maxImageSize = 5242880; // 5 MB
+  static const int maxImageSize = 2097152; // 2 MB safe upper bound per JPEG frame
+  static const int maxBufferCapacity = headerSize + maxMetaSize + maxImageSize + 65536;
 
   ServerSocket? _server;
   Socket? _activeClient;
@@ -80,19 +89,35 @@ class CarlaCameraStreamService extends ChangeNotifier {
   int _framesDropped = 0;
   int get framesDropped => _framesDropped;
 
+  int _framesMalformed = 0;
+  int get framesMalformed => _framesMalformed;
+
+  int _framesSuperseded = 0;
+  int get framesSuperseded => _framesSuperseded;
+
   double _currentFps = 0.0;
   double get currentFps => _currentFps;
 
   String? _currentRunId;
   String? get currentRunId => _currentRunId;
 
+  int _sourceGeneration = 1;
+  int get sourceGeneration => _sourceGeneration;
+
   int? _lastSequenceNumber;
   DateTime? _lastFrameReceivedAt;
+  bool _latestFrameConsumed = true;
   final List<DateTime> _frameTimestamps = [];
   Timer? _watchdogTimer;
 
-  // Buffer for incoming packet chunks
-  final BytesBuilder _buffer = BytesBuilder(copy: false);
+  // Incremental ring/compacting receive buffer (avoids copying on every chunk)
+  Uint8List _rxBuf = Uint8List(65536);
+  int _rxStart = 0;
+  int _rxEnd = 0;
+
+  void markLatestFrameConsumed() {
+    _latestFrameConsumed = true;
+  }
 
   Future<void> start({int port = defaultPort}) async {
     if (_isRunning) return;
@@ -104,11 +129,16 @@ class CarlaCameraStreamService extends ChangeNotifier {
       _statusMessage = 'Listening for CARLA camera on port $port';
       _framesReceived = 0;
       _framesDropped = 0;
+      _framesMalformed = 0;
+      _framesSuperseded = 0;
       _currentFps = 0.0;
       _latestFrame = null;
+      _latestFrameConsumed = true;
       _currentRunId = null;
       _lastSequenceNumber = null;
-      _buffer.clear();
+      _lastFrameReceivedAt = null;
+      _sourceGeneration++;
+      _resetRxBuffer();
       _frameTimestamps.clear();
 
       _watchdogTimer?.cancel();
@@ -141,26 +171,37 @@ class CarlaCameraStreamService extends ChangeNotifier {
     _status = CarlaStreamStatus.idle;
     _statusMessage = 'Idle';
     _latestFrame = null;
-    _buffer.clear();
+    _latestFrameConsumed = true;
+    _resetRxBuffer();
     _frameTimestamps.clear();
     notifyListeners();
   }
 
   void resetSession() {
+    _sourceGeneration++;
     _currentRunId = null;
     _lastSequenceNumber = null;
     _latestFrame = null;
-    _buffer.clear();
+    _latestFrameConsumed = true;
+    _lastFrameReceivedAt = null;
+    _resetRxBuffer();
     _frameTimestamps.clear();
     _currentFps = 0.0;
     notifyListeners();
   }
 
+  void _resetRxBuffer() {
+    _rxStart = 0;
+    _rxEnd = 0;
+  }
+
   void _handleClientConnection(Socket client) {
-    // If another client is already connected, close it and accept the newest
     _activeClient?.destroy();
     _activeClient = client;
-    _buffer.clear();
+    _sourceGeneration++;
+    _currentRunId = null;
+    _lastSequenceNumber = null;
+    _resetRxBuffer();
     _status = CarlaStreamStatus.connected;
     _statusMessage = 'Connected to CARLA video streamer';
     notifyListeners();
@@ -182,7 +223,7 @@ class CarlaCameraStreamService extends ChangeNotifier {
   void _handleClientDisconnect() {
     _activeClient?.destroy();
     _activeClient = null;
-    _buffer.clear();
+    _resetRxBuffer();
     if (_isRunning) {
       _status = CarlaStreamStatus.listening;
       _statusMessage = 'Listening for CARLA camera on port $_port';
@@ -201,9 +242,9 @@ class CarlaCameraStreamService extends ChangeNotifier {
 
     if (_lastFrameReceivedAt != null) {
       final elapsedMs = now.difference(_lastFrameReceivedAt!).inMilliseconds;
-      if (elapsedMs > 1000) {
+      if (elapsedMs > cameraStaleThreshold.inMilliseconds) {
         _status = CarlaStreamStatus.stale;
-        _statusMessage = 'Camera stream stale (>1s)';
+        _statusMessage = 'Camera stream stale (>${cameraStaleThreshold.inSeconds}s)';
       } else {
         _status = CarlaStreamStatus.connected;
         _statusMessage = 'Streaming (${_currentFps.toStringAsFixed(1)} FPS)';
@@ -223,121 +264,159 @@ class CarlaCameraStreamService extends ChangeNotifier {
     }
   }
 
-  /// Appends incoming data to buffer and parses complete frames.
   void _handleIncomingData(Uint8List chunk, {DateTime? currentTime}) {
-    _buffer.add(chunk);
+    _appendChunk(chunk);
     _parseBuffer(currentTime: currentTime);
   }
 
-  /// Parses buffered bytes. Package visibility for unit testing.
   @visibleForTesting
   void parseBytes(Uint8List bytes, {DateTime? currentTime}) {
-    _buffer.add(bytes);
+    _appendChunk(bytes);
     _parseBuffer(currentTime: currentTime);
+  }
+
+  void _appendChunk(Uint8List chunk) {
+    if (chunk.isEmpty) return;
+    final unread = _rxEnd - _rxStart;
+    final needed = unread + chunk.length;
+
+    if (needed > maxBufferCapacity) {
+      // Defensive reset if stream becomes hopelessly backed up / corrupted.
+      _framesDropped++;
+      _resetRxBuffer();
+      if (chunk.length > maxBufferCapacity) return;
+    }
+
+    if (_rxBuf.length - _rxEnd < chunk.length) {
+      // Compact unread prefix to index 0 first before reallocating.
+      if (_rxStart > 0 && unread > 0) {
+        _rxBuf.setRange(0, unread, _rxBuf, _rxStart);
+      }
+      _rxStart = 0;
+      _rxEnd = unread;
+
+      if (_rxBuf.length - _rxEnd < chunk.length) {
+        var newCap = _rxBuf.length * 2;
+        while (newCap < _rxEnd + chunk.length) {
+          newCap *= 2;
+        }
+        newCap = newCap.clamp(_rxEnd + chunk.length, maxBufferCapacity);
+        final nextBuf = Uint8List(newCap);
+        if (unread > 0) {
+          nextBuf.setRange(0, unread, _rxBuf, 0);
+        }
+        _rxBuf = nextBuf;
+      }
+    }
+
+    _rxBuf.setRange(_rxEnd, _rxEnd + chunk.length, chunk);
+    _rxEnd += chunk.length;
   }
 
   void _parseBuffer({DateTime? currentTime}) {
-    Uint8List bytes = _buffer.toBytes();
-
-    while (bytes.length >= headerSize) {
-      // Find magic bytes
+    while (_rxEnd - _rxStart >= headerSize) {
+      // Find magic bytes directly via read offset
       int magicIndex = -1;
-      for (int i = 0; i <= bytes.length - 4; i++) {
-        if (bytes[i] == magicBytes[0] &&
-            bytes[i + 1] == magicBytes[1] &&
-            bytes[i + 2] == magicBytes[2] &&
-            bytes[i + 3] == magicBytes[3]) {
+      for (int i = _rxStart; i <= _rxEnd - 4; i++) {
+        if (_rxBuf[i] == magicBytes[0] &&
+            _rxBuf[i + 1] == magicBytes[1] &&
+            _rxBuf[i + 2] == magicBytes[2] &&
+            _rxBuf[i + 3] == magicBytes[3]) {
           magicIndex = i;
           break;
         }
       }
 
       if (magicIndex == -1) {
-        // No magic bytes found; discard all except last 3 bytes (in case magic is split across chunks)
-        _buffer.clear();
-        if (bytes.length > 3) {
-          _buffer.add(bytes.sublist(bytes.length - 3));
+        // Keep trailing <= 3 bytes in case "CDVF" splits across chunks
+        final unread = _rxEnd - _rxStart;
+        final keep = unread > 3 ? 3 : unread;
+        if (keep > 0) {
+          _rxBuf.setRange(0, keep, _rxBuf, _rxEnd - keep);
         }
+        _rxStart = 0;
+        _rxEnd = keep;
         return;
       }
 
-      if (magicIndex > 0) {
-        // Discard junk bytes before magic
-        bytes = Uint8List.sublistView(bytes, magicIndex);
+      if (magicIndex > _rxStart) {
+        _rxStart = magicIndex;
       }
 
-      if (bytes.length < headerSize) {
-        _buffer.clear();
-        _buffer.add(bytes);
+      if (_rxEnd - _rxStart < headerSize) {
         return;
       }
 
-      final ByteData byteData = ByteData.sublistView(bytes);
-      final int version = byteData.getUint16(4, Endian.big);
-      final int metaLen = byteData.getUint32(6, Endian.big);
-      final int imgLen = byteData.getUint32(10, Endian.big);
+      final bd = ByteData.sublistView(_rxBuf, _rxStart, _rxStart + headerSize);
+      final version = bd.getUint16(4, Endian.big);
+      final metaLen = bd.getUint32(6, Endian.big);
+      final imgLen = bd.getUint32(10, Endian.big);
 
-      // Sanity checks on size
       if (version != 1 || metaLen > maxMetaSize || imgLen > maxImageSize) {
-        // Corrupted header, skip past the bad magic to search for next
         _framesDropped++;
-        bytes = Uint8List.sublistView(bytes, 4);
+        _framesMalformed++;
+        _rxStart += 4; // Skip invalid magic prefix and resync
         continue;
       }
 
-      final int totalPacketSize = headerSize + metaLen + imgLen;
-      if (bytes.length < totalPacketSize) {
-        // Incomplete packet; wait for more data
-        _buffer.clear();
-        _buffer.add(bytes);
+      final totalPacketSize = headerSize + metaLen + imgLen;
+      if (_rxEnd - _rxStart < totalPacketSize) {
+        // Wait for remaining payload bytes
         return;
       }
 
-      // Extract metadata
-      final Uint8List metaBytes = Uint8List.sublistView(bytes, headerSize, headerSize + metaLen);
-      final Uint8List imgBytes = Uint8List.sublistView(bytes, headerSize + metaLen, totalPacketSize);
+      final metaSlice = Uint8List.sublistView(
+        _rxBuf,
+        _rxStart + headerSize,
+        _rxStart + headerSize + metaLen,
+      );
+      final imgCopy = Uint8List(imgLen);
+      imgCopy.setRange(0, imgLen, _rxBuf, _rxStart + headerSize + metaLen);
 
-      _processExtractedFrame(metaBytes, imgBytes, currentTime: currentTime);
-
-      // Advance buffer
-      bytes = Uint8List.sublistView(bytes, totalPacketSize);
+      _rxStart += totalPacketSize;
+      _processExtractedFrame(metaSlice, imgCopy, currentTime: currentTime);
     }
 
-    _buffer.clear();
-    if (bytes.isNotEmpty) {
-      _buffer.add(bytes);
+    if (_rxStart >= _rxEnd) {
+      _resetRxBuffer();
     }
   }
 
-  void _processExtractedFrame(Uint8List metaBytes, Uint8List imgBytes, {DateTime? currentTime}) {
+  void _processExtractedFrame(
+    Uint8List metaBytes,
+    Uint8List imgBytes, {
+    DateTime? currentTime,
+  }) {
     final now = currentTime ?? DateTime.now();
     try {
-      final String metaStr = utf8.decode(metaBytes);
+      final metaStr = utf8.decode(metaBytes);
       final Map<String, dynamic> meta = jsonDecode(metaStr);
 
-      final String runId = meta['scenarioRunId'] as String? ?? 'unknown';
-      final int seq = (meta['sequenceNumber'] as num?)?.toInt() ?? 0;
-      final double simTime = (meta['simulationTime'] as num?)?.toDouble() ?? 0.0;
-      final int simFrame = (meta['simulationFrame'] as num?)?.toInt() ?? 0;
-      final int width = (meta['width'] as num?)?.toInt() ?? 640;
-      final int height = (meta['height'] as num?)?.toInt() ?? 480;
-      final String format = (meta['format'] as String?) ?? 'jpeg';
-      final int protoVer = (meta['protocolVersion'] as num?)?.toInt() ?? 1;
+      final runId = meta['scenarioRunId'] as String? ?? 'unknown';
+      final seq = (meta['sequenceNumber'] as num?)?.toInt() ?? 0;
+      final simTime = (meta['simulationTime'] as num?)?.toDouble() ?? 0.0;
+      final simFrame = (meta['simulationFrame'] as num?)?.toInt() ?? 0;
+      final width = (meta['width'] as num?)?.toInt() ?? 640;
+      final height = (meta['height'] as num?)?.toInt() ?? 480;
+      final format = (meta['format'] as String?) ?? 'jpeg';
+      final protoVer = (meta['protocolVersion'] as num?)?.toInt() ?? 1;
 
-      // Handle session reset or sequence ordering
       if (_currentRunId == null || _currentRunId != runId) {
         _currentRunId = runId;
         _lastSequenceNumber = seq;
       } else if (_lastSequenceNumber != null && seq <= _lastSequenceNumber!) {
-        // Reject out-of-order or duplicate frame
         _framesDropped++;
         return;
       } else {
         _lastSequenceNumber = seq;
       }
 
-      // Update frame statistics and FPS
       _framesReceived++;
+      if (!_latestFrameConsumed && _latestFrame != null) {
+        _framesSuperseded++;
+      }
+      _latestFrameConsumed = false;
+
       _lastFrameReceivedAt = now;
       _frameTimestamps.add(now);
       while (_frameTimestamps.isNotEmpty &&
@@ -360,8 +439,9 @@ class CarlaCameraStreamService extends ChangeNotifier {
         width: width,
         height: height,
         format: format,
-        imageBytes: Uint8List.fromList(imgBytes),
+        imageBytes: imgBytes,
         receivedAt: now,
+        sourceGeneration: _sourceGeneration,
       );
 
       _status = CarlaStreamStatus.connected;
@@ -369,6 +449,7 @@ class CarlaCameraStreamService extends ChangeNotifier {
       notifyListeners();
     } catch (e) {
       _framesDropped++;
+      _framesMalformed++;
       debugPrint('Error parsing extracted frame: $e');
     }
   }

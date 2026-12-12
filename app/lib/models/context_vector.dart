@@ -1,6 +1,14 @@
+import 'alert_explanation.dart';
+import 'frame_metadata.dart';
+import 'risk_level.dart';
 import '../engine/roadguard_risk_engine.dart';
 import '../engine/temporal_risk_memory.dart';
+import '../managers/overspeed_monitor.dart';
 import '../services/imu_service.dart';
+
+export 'alert_explanation.dart';
+export 'frame_metadata.dart';
+export 'risk_level.dart';
 
 /// The observed environmental category. `unknown` is deliberately distinct
 /// from clear weather: a missing provider response must never imply good
@@ -15,9 +23,7 @@ enum VisibilityAssessment { poor, adequate, unknown }
 /// Physical phone IMU remains [unknown] until mount calibration exists.
 enum MotionClassification { unknown, normal, hardBraking, rapidAcceleration }
 
-/// Hazard severity. It is not a probability of collision and is independent
-/// from input availability.
-enum RiskLevel { low, moderate, high, critical }
+/// Risk level definition lives in `risk_level.dart` and is re-exported above.
 
 /// Quality/status of the inputs used by an assessment. A known hazard remains
 /// visible even when this is limited.
@@ -49,6 +55,12 @@ class ContextVector {
   final double? closestVehicleArea;
   final double? visualGrowthPerSecond;
   final bool visualDataFresh;
+  final bool roadDataFresh;
+  final PerceptionAvailability trafficAvailability;
+  final PerceptionAvailability roadAvailability;
+  final double? speedLimitConfidence;
+  final String? speedLimitSource;
+  final OverspeedBand? persistentOverspeedBand;
   final MotionClassification motion;
   /// Signed longitudinal acceleration in m/s² where available. Positive is
   /// acceleration in the direction of travel; negative is deceleration.
@@ -79,6 +91,12 @@ class ContextVector {
     this.closestVehicleArea,
     this.visualGrowthPerSecond,
     this.visualDataFresh = true,
+    this.roadDataFresh = true,
+    this.trafficAvailability = PerceptionAvailability.fresh,
+    this.roadAvailability = PerceptionAvailability.fresh,
+    this.speedLimitConfidence,
+    this.speedLimitSource,
+    this.persistentOverspeedBand,
     required this.motion,
     this.longitudinalAcceleration,
     this.telemetryFresh = true,
@@ -169,6 +187,7 @@ class RiskAssessment {
   final DateTime? raisedAt;
   final RiskLevel? previousLevel;
   final bool isStale;
+  final AlertExplanation? explanation;
 
   const RiskAssessment({
     required this.level,
@@ -194,6 +213,7 @@ class RiskAssessment {
     this.raisedAt,
     this.previousLevel,
     this.isStale = false,
+    this.explanation,
   });
 
   String get howExplanation => whatHappened;
@@ -223,6 +243,7 @@ class RiskAssessment {
     DateTime? raisedAt,
     RiskLevel? previousLevel,
     bool? isStale,
+    AlertExplanation? explanation,
   }) => RiskAssessment(
     level: level ?? this.level,
     trafficRiskLevel: trafficRiskLevel ?? this.trafficRiskLevel,
@@ -247,5 +268,6 @@ class RiskAssessment {
     raisedAt: raisedAt ?? this.raisedAt,
     previousLevel: previousLevel ?? this.previousLevel,
     isStale: isStale ?? this.isStale,
+    explanation: explanation ?? this.explanation,
   );
 }

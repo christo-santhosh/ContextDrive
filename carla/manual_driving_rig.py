@@ -285,9 +285,17 @@ class VirtualCameraStreamer:
     """
     Captures forward-facing road video from a dedicated CARLA RGB sensor
     and streams compressed JPEG frames over USB-C (via ADB port forwarding)
-    to the ContextDrive phone app.
+    to the ContextDrive phone app using a non-accumulating 1-slot latest-frame
+    mailbox. JPEG encoding runs on the sender worker thread so CARLA's sensor
+    callback never blocks on OpenCV compression.
     """
-    def __init__(self, ego_vehicle, world, run_id, host='127.0.0.1', port=8088, fps=15, quality=75, width=640, height=480):
+
+    PROFILES = {
+        'carla-perf': {'width': 480, 'height': 360, 'fps': 12, 'quality': 60},
+        'high-quality': {'width': 640, 'height': 480, 'fps': 15, 'quality': 75},
+    }
+
+    def __init__(self, ego_vehicle, world, run_id, host='127.0.0.1', port=8088, fps=12, quality=60, width=480, height=360, attach_sensor=True):
         self.ego_vehicle = ego_vehicle
         self.world = world
         self.run_id = run_id
@@ -300,15 +308,20 @@ class VirtualCameraStreamer:
         self.active = True
         self.sensor = None
         self.seq_counter = 0
-        self.queue = queue.Queue(maxsize=5)
+        self._frame_lock = threading.Condition()
+        self._latest_item = None
+        self.frames_dropped = 0
+        self.frames_superseded = 0
+        self.frames_sent = 0
         self.thread = None
 
         if self.host in ('127.0.0.1', 'localhost'):
             ensure_adb_forward(self.port)
 
-        self._setup_sensor()
-        self.thread = threading.Thread(target=self._worker, daemon=True)
-        self.thread.start()
+        if attach_sensor:
+            self._setup_sensor()
+            self.thread = threading.Thread(target=self._worker, daemon=True)
+            self.thread.start()
 
     def _setup_sensor(self):
         try:
@@ -346,26 +359,94 @@ class VirtualCameraStreamer:
         if not self or not self.active:
             return
         try:
-            import cv2
-            raw = np.frombuffer(image.raw_data, dtype=np.uint8)
-            # CARLA gives BGRA; cv2.imencode expects BGR
-            bgr = np.reshape(raw, (image.height, image.width, 4))[:, :, :3]
-            _, encoded = cv2.imencode('.jpg', bgr, [cv2.IMWRITE_JPEG_QUALITY, self.quality])
-            jpeg_bytes = encoded.tobytes()
-
-            self.seq_counter += 1
-            item = (self.seq_counter, image.timestamp, image.frame, image.width, image.height, jpeg_bytes)
-
-            try:
-                self.queue.put_nowait(item)
-            except queue.Full:
-                try:
-                    self.queue.get_nowait()
-                except queue.Empty:
-                    pass
-                self.queue.put_nowait(item)
+            # Copy only raw BGRA bytes in CARLA callback; JPEG encode in _worker.
+            self.enqueue_raw_frame(
+                sim_time=image.timestamp,
+                sim_frame=int(image.frame),
+                width=image.width,
+                height=image.height,
+                raw_bgra=bytes(image.raw_data),
+            )
         except Exception:
             pass
+
+    def enqueue_raw_frame(self, *, sim_time, sim_frame, width, height, raw_bgra):
+        """Stores the newest raw BGRA frame in a 1-slot mailbox without blocking CARLA."""
+        with self._frame_lock:
+            self.seq_counter += 1
+            if self._latest_item is not None:
+                self.frames_dropped += 1
+                self.frames_superseded += 1
+            self._latest_item = (
+                'raw',
+                self.seq_counter,
+                sim_time,
+                int(sim_frame),
+                width,
+                height,
+                raw_bgra,
+            )
+            self._frame_lock.notify()
+
+    def enqueue_latest_frame(self, *, sim_time, sim_frame, width, height, jpeg_bytes):
+        """Stores only the newest encoded frame, overwriting any unconsumed slot."""
+        with self._frame_lock:
+            self.seq_counter += 1
+            if self._latest_item is not None:
+                self.frames_dropped += 1
+                self.frames_superseded += 1
+            self._latest_item = (
+                'jpeg',
+                self.seq_counter,
+                sim_time,
+                int(sim_frame),
+                width,
+                height,
+                jpeg_bytes,
+            )
+            self._frame_lock.notify()
+
+    def take_latest_frame(self, timeout=0.2):
+        """Waits briefly for the newest available frame, encoding raw BGRA if needed."""
+        with self._frame_lock:
+            if self._latest_item is None and self.active:
+                self._frame_lock.wait(timeout=timeout)
+            item = self._latest_item
+            self._latest_item = None
+        if item is None:
+            return None
+        kind, seq, sim_time, sim_frame, width, height, payload = item
+        if kind == 'jpeg':
+            return (seq, sim_time, sim_frame, width, height, payload)
+        try:
+            import cv2
+            raw = np.frombuffer(payload, dtype=np.uint8)
+            bgr = np.reshape(raw, (height, width, 4))[:, :, :3]
+            ok, encoded = cv2.imencode('.jpg', bgr, [cv2.IMWRITE_JPEG_QUALITY, self.quality])
+            if not ok:
+                self.frames_dropped += 1
+                return None
+            return (seq, sim_time, sim_frame, width, height, encoded.tobytes())
+        except Exception:
+            self.frames_dropped += 1
+            return None
+
+    def build_packet(self, item):
+        seq, sim_time, sim_frame, width, height, jpeg_bytes = item
+        meta = {
+            "protocolVersion": 1,
+            "scenarioRunId": self.run_id,
+            "sequenceNumber": seq,
+            "simulationTime": round(sim_time, 3),
+            "simulationFrame": int(sim_frame),
+            "width": width,
+            "height": height,
+            "format": "jpeg"
+        }
+        meta_bytes = json.dumps(meta).encode('utf-8')
+        # Header: CDVF (4B) + Version(2B) + meta_len(4B) + img_len(4B) = 14B
+        header = struct.pack('>4sHII', b'CDVF', 1, len(meta_bytes), len(jpeg_bytes))
+        return header + meta_bytes + jpeg_bytes
 
     def _worker(self):
         last_forward_check = 0.0
@@ -381,30 +462,18 @@ class VirtualCameraStreamer:
                 sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 sock.settimeout(2.0)
                 sock.connect((self.host, self.port))
-                sock.settimeout(None)
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                sock.settimeout(1.0)
                 print(f"[OK] Virtual Camera USB stream connected -> {self.host}:{self.port}")
                 while self.active:
-                    try:
-                        seq, sim_time, sim_frame, width, height, jpeg_bytes = self.queue.get(timeout=0.2)
-                    except queue.Empty:
+                    item = self.take_latest_frame(timeout=0.2)
+                    if item is None:
                         continue
-
-                    meta = {
-                        "protocolVersion": 1,
-                        "scenarioRunId": self.run_id,
-                        "sequenceNumber": seq,
-                        "simulationTime": round(sim_time, 3),
-                        "simulationFrame": int(sim_frame),
-                        "width": width,
-                        "height": height,
-                        "format": "jpeg"
-                    }
-                    meta_bytes = json.dumps(meta).encode('utf-8')
-                    # Header: CDVF (4B) + Version(2B) + meta_len(4B) + img_len(4B) = 14B
-                    header = struct.pack('>4sHII', b'CDVF', 1, len(meta_bytes), len(jpeg_bytes))
-                    sock.sendall(header + meta_bytes + jpeg_bytes)
+                    sock.sendall(self.build_packet(item))
+                    self.frames_sent += 1
             except (socket.error, ConnectionRefusedError, BrokenPipeError, TimeoutError, OSError):
-                time.sleep(1.0)
+                if self.active:
+                    time.sleep(0.5)
             finally:
                 if sock:
                     try:
@@ -413,7 +482,10 @@ class VirtualCameraStreamer:
                         pass
 
     def destroy(self):
-        self.active = False
+        with self._frame_lock:
+            self.active = False
+            self._latest_item = None
+            self._frame_lock.notify_all()
         if self.sensor is not None:
             try:
                 self.sensor.stop()
@@ -477,11 +549,12 @@ def main():
     parser.add_argument('--night', action='store_true', help='Apply night lighting in simulator and telemetry')
     parser.add_argument('--visibility', default=None, help='Explicit visibility category, e.g. poor, adequate, clear (default: None)')
     parser.add_argument('--stream-video', action='store_true', help='Stream CARLA virtual camera frames to ContextDrive phone over USB')
+    parser.add_argument('--video-profile', choices=['carla-perf', 'high-quality'], default='carla-perf', help='Virtual camera preset (carla-perf=480x360@12fps Q60, high-quality=640x480@15fps Q75)')
     parser.add_argument('--video-host', default=None, help='Target host IP for video stream (default: 127.0.0.1 via ADB forward)')
     parser.add_argument('--video-port', type=int, default=8088, help='ContextDrive phone camera stream port (default: 8088)')
-    parser.add_argument('--video-fps', type=int, default=15, help='Target frame rate for virtual camera stream (default: 15)')
-    parser.add_argument('--video-quality', type=int, default=75, help='JPEG compression quality 1-100 (default: 75)')
-    parser.add_argument('--video-res', default='640x480', help='Virtual camera resolution (default: 640x480)')
+    parser.add_argument('--video-fps', type=int, default=None, help='Override target frame rate for virtual camera stream')
+    parser.add_argument('--video-quality', type=int, default=None, help='Override JPEG compression quality 1-100')
+    parser.add_argument('--video-res', default=None, help='Override virtual camera resolution (e.g. 480x360 or 640x480)')
     args = parser.parse_args()
 
     try:
@@ -563,16 +636,24 @@ def main():
         # ── Virtual Camera USB Streamer ──
         virtual_camera_streamer = None
         if args.stream_video:
-            try:
-                v_w, v_h = [int(x) for x in args.video_res.lower().split('x')]
-            except Exception:
-                v_w, v_h = 640, 480
+            preset = VirtualCameraStreamer.PROFILES.get(
+                args.video_profile,
+                VirtualCameraStreamer.PROFILES['carla-perf'],
+            )
+            v_w, v_h = preset['width'], preset['height']
+            if args.video_res:
+                try:
+                    v_w, v_h = [int(x) for x in args.video_res.lower().split('x')]
+                except Exception:
+                    pass
+            v_fps = args.video_fps if args.video_fps is not None else preset['fps']
+            v_qual = args.video_quality if args.video_quality is not None else preset['quality']
             v_host = args.video_host if args.video_host else '127.0.0.1'
-            print(f"[STEP] Starting Virtual Camera streamer -> {v_host}:{args.video_port}...")
+            print(f"[STEP] Starting Virtual Camera streamer ({args.video_profile}) -> {v_host}:{args.video_port}...")
             virtual_camera_streamer = VirtualCameraStreamer(
                 ego_vehicle, world, scenario_run_id,
                 host=v_host,
-                port=args.video_port, fps=args.video_fps, quality=args.video_quality,
+                port=args.video_port, fps=v_fps, quality=v_qual,
                 width=v_w, height=v_h
             )
 

@@ -22,6 +22,33 @@ import 'road_map_screen.dart';
 import 'trip_history_screen.dart';
 import 'widgets/road_hazard_painter.dart';
 
+class _OverlayFrameState {
+  final List<DetectedObject> carlaTraffic;
+  final List<RoadHazardDetection> roadDetections;
+  final String? diagnosticsBanner;
+  final int revision;
+
+  const _OverlayFrameState({
+    this.carlaTraffic = const [],
+    this.roadDetections = const [],
+    this.diagnosticsBanner,
+    this.revision = 0,
+  });
+
+  _OverlayFrameState copyWith({
+    List<DetectedObject>? carlaTraffic,
+    List<RoadHazardDetection>? roadDetections,
+    String? diagnosticsBanner,
+    int? revision,
+  }) =>
+      _OverlayFrameState(
+        carlaTraffic: carlaTraffic ?? this.carlaTraffic,
+        roadDetections: roadDetections ?? this.roadDetections,
+        diagnosticsBanner: diagnosticsBanner ?? this.diagnosticsBanner,
+        revision: revision ?? this.revision,
+      );
+}
+
 enum PerceptionSource {
   phoneCamera,
   carlaVirtualCamera,
@@ -48,11 +75,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   YOLO? _carlaYolo;
   bool _isCarlaYoloInitialized = false;
   bool _isProcessingCarlaFrame = false;
-  // These are tracker-smoothed rectangles. They intentionally remain visible
-  // between video frames so the overlay does not blink at the CARLA stream
-  // frame rate while inference runs at a lower rate.
-  List<DetectedObject> _carlaDetections = [];
-  List<RoadHazardDetection> _latestRoadDetections = [];
+  bool _isDisposed = false;
+  final ValueNotifier<_OverlayFrameState> _overlayNotifier =
+      ValueNotifier<_OverlayFrameState>(const _OverlayFrameState());
   int? _lastProcessedSequence;
   CarlaCameraStreamService? _streamService;
 
@@ -90,9 +115,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _isDisposed = true;
     WidgetsBinding.instance.removeObserver(this);
     _streamService?.removeListener(_onCarlaStreamFrame);
+    _overlayNotifier.dispose();
     _yoloController.dispose();
+    unawaited(_carlaYolo?.dispose());
+    _carlaYolo = null;
+    _isCarlaYoloInitialized = false;
+    unawaited(_roadDetector.dispose());
     super.dispose();
   }
 
@@ -254,7 +285,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   void _onCarlaStreamFrame() {
-    if (!mounted || _perceptionSource != PerceptionSource.carlaVirtualCamera) return;
+    if (_isDisposed ||
+        !mounted ||
+        _perceptionSource != PerceptionSource.carlaVirtualCamera) {
+      return;
+    }
     final streamService = _streamService ?? context.read<CarlaCameraStreamService>();
     final frame = streamService.latestFrame;
     if (frame == null || frame.isStale) {
@@ -262,23 +297,44 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       return;
     }
     if (frame.sequenceNumber == _lastProcessedSequence) return;
-    if (_isProcessingCarlaFrame) return;
+    final riskManager = context.read<RiskManager>();
+    if (!riskManager.inferenceScheduler.shouldRunTrafficInference(
+      trafficBusy: _isProcessingCarlaFrame,
+    )) {
+      return;
+    }
 
+    streamService.markLatestFrameConsumed();
     _lastProcessedSequence = frame.sequenceNumber;
     _isProcessingCarlaFrame = true;
-    _runCarlaYoloInference(frame);
+    final frameMeta = FrameMetadata(
+      sequenceNumber: frame.sequenceNumber,
+      capturedAt: frame.receivedAt,
+      sourceGeneration: riskManager.perceptionCoordinator.sourceGeneration,
+      sourceName: 'carla',
+      simulationFrame: frame.simulationFrame,
+      simulationTime: frame.simulationTime,
+    );
+    _runCarlaYoloInference(frame, frameMeta);
   }
 
-  Future<void> _runCarlaYoloInference(CarlaVideoFrame frame) async {
+  Future<void> _runCarlaYoloInference(
+    CarlaVideoFrame frame,
+    FrameMetadata frameMeta,
+  ) async {
     try {
+      if (_isDisposed) return;
       if (_carlaYolo == null || !_isCarlaYoloInitialized) {
         _carlaYolo = YOLO(modelPath: 'yolo26n', task: YOLOTask.detect);
         await _carlaYolo!.loadModel();
+        if (_isDisposed) return;
         _isCarlaYoloInitialized = true;
       }
       final sw = Stopwatch()..start();
       final results = await _carlaYolo!.predict(frame.imageBytes);
       sw.stop();
+      if (_isDisposed || !mounted) return;
+
       final rawDetections = results['detections'] as List<dynamic>? ?? [];
       final mapped = <DetectedObject>[];
       for (final item in rawDetections) {
@@ -298,59 +354,69 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           }
         }
       }
-      final frameAge = DateTime.now().difference(frame.receivedAt);
-      if (mounted &&
+      final evalNow = DateTime.now();
+      final frameAge = evalNow.difference(frame.receivedAt);
+      if (!_isDisposed &&
+          mounted &&
           _perceptionSource == PerceptionSource.carlaVirtualCamera &&
-          !frame.isStale) {
+          !frame.isStaleAt(evalNow)) {
         final riskManager = context.read<RiskManager>();
+        final trafficMs =
+            (results['inferenceMs'] as num?)?.toInt() ?? sw.elapsedMilliseconds;
         riskManager.inferenceScheduler.recordTrafficInference(
-          durationMs: (results['inferenceMs'] as num?)?.toInt() ?? sw.elapsedMilliseconds,
+          durationMs: trafficMs,
           delegate: results['accelerator']?.toString(),
-          now: DateTime.now(),
+          now: evalNow,
         );
         riskManager.updateDetections(
           mapped,
-          // The tracker timeline is based on when this image arrived, not
-          // when inference happened to complete. This keeps a slow inference
-          // from extending the apparent freshness of old visual evidence.
+          frameMeta: frameMeta,
           observationTime: frame.receivedAt,
           sourceFrame: frame.simulationFrame,
           sequenceNumber: frame.sequenceNumber,
           simulationTime: frame.simulationTime,
           frameAge: frameAge,
         );
-        if (riskManager.inferenceScheduler
-            .shouldRunRoadInferenceNext(roadBusy: _roadDetector.isBusy)) {
+        if (riskManager.inferenceScheduler.shouldRunRoadInferenceNext(
+          roadBusy: _roadDetector.isBusy,
+          now: evalNow,
+        )) {
           unawaited(_scheduleRoadHazardInference(
             frame.imageBytes,
-            observationTime: frame.receivedAt,
+            frameMeta: frameMeta,
+            expectedSource: PerceptionSource.carlaVirtualCamera,
           ));
         }
-        setState(() {
-          // Draw the ObjectTracker's EMA-smoothed boxes rather than raw YOLO
-          // rectangles. A short missed-detection grace avoids visual blinking;
-          // stale-camera protection still removes all overlays promptly.
-          _carlaDetections = riskManager.currentTracks
-              .where((track) =>
-                  (track.type == RoadObjectType.roadVehicle ||
-                      track.type == RoadObjectType.vulnerableRoadUser) &&
-                  track.framesMissed <= 2)
-              .map((track) => DetectedObject(
-                    label: track.label,
-                    confidence: track.confidence,
-                    boundingBox: track.smoothedBox,
-                    type: track.type,
-                  ))
-              .toList(growable: false);
-        });
+
+        final smoothed = riskManager.currentTracks
+            .where((track) =>
+                (track.type == RoadObjectType.roadVehicle ||
+                    track.type == RoadObjectType.vulnerableRoadUser) &&
+                track.framesMissed <= 2)
+            .map((track) => DetectedObject(
+                  label: track.label,
+                  confidence: track.confidence,
+                  boundingBox: track.smoothedBox,
+                  type: track.type,
+                ))
+            .toList(growable: false);
+
+        final sched = riskManager.inferenceScheduler;
+        final banner =
+            'T ${trafficMs}ms | R ${sched.lastRoadLatencyMs}ms | age ${frameAge.inMilliseconds}ms';
+        _overlayNotifier.value = _overlayNotifier.value.copyWith(
+          carlaTraffic: smoothed,
+          diagnosticsBanner: banner,
+          revision: _overlayNotifier.value.revision + 1,
+        );
       }
     } catch (e) {
       debugPrint('CARLA YOLO inference error: $e');
     } finally {
       _isProcessingCarlaFrame = false;
-      // The receiver stores only its newest frame. Run that fresh frame next
-      // instead of building an inference queue of obsolete JPEGs.
-      if (mounted && _perceptionSource == PerceptionSource.carlaVirtualCamera) {
+      if (!_isDisposed &&
+          mounted &&
+          _perceptionSource == PerceptionSource.carlaVirtualCamera) {
         _onCarlaStreamFrame();
       }
     }
@@ -358,26 +424,28 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   Future<void> _scheduleRoadHazardInference(
     Uint8List jpegBytes, {
-    required DateTime observationTime,
+    required FrameMetadata frameMeta,
+    required PerceptionSource expectedSource,
   }) async {
     final res = await _roadDetector.detectFromJpeg(
       jpegBytes,
-      observationTime: observationTime,
+      observationTime: frameMeta.capturedAt,
     );
-    if (!mounted) return;
+    if (_isDisposed || !mounted || _perceptionSource != expectedSource) return;
     final riskManager = context.read<RiskManager>();
-    riskManager.inferenceScheduler.recordRoadInference(
-      durationMs: res.durationMs,
-      delegate: res.delegate,
-      now: DateTime.now(),
-    );
+    riskManager.setRoadModelAvailable(_roadDetector.isLoaded);
+    if (!_roadDetector.isLoaded) return;
+
     riskManager.updateRoadHazardDetections(
       res.detections,
-      observationTime: observationTime,
+      frameMeta: frameMeta,
+      inferenceDurationMs: res.durationMs,
+      delegate: res.delegate,
     );
-    setState(() {
-      _latestRoadDetections = res.detections;
-    });
+    _overlayNotifier.value = _overlayNotifier.value.copyWith(
+      roadDetections: res.detections,
+      revision: _overlayNotifier.value.revision + 1,
+    );
   }
 
   Future<void> _togglePerceptionSource() async {
@@ -392,31 +460,29 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final riskManager = context.read<RiskManager>();
     final stream = context.read<CarlaCameraStreamService>();
 
+    riskManager.inferenceScheduler.applyProfile(InferenceScheduleProfile.carlaDemo);
+    riskManager.resetTracking();
+    _overlayNotifier.value = const _OverlayFrameState();
     setState(() {
       _perceptionSource = PerceptionSource.carlaVirtualCamera;
-      _carlaDetections = [];
       _lastProcessedSequence = null;
+      _isProcessingCarlaFrame = false;
     });
-    // Pause physical camera on Android
     try {
       await _yoloController.pause();
     } catch (e) {
       debugPrint('Error pausing YOLO controller: $e');
     }
-    // Clear tracking history to prevent old proximity state from carrying over
-    riskManager.resetTracking();
 
-    // Start stream service if not running
     if (!stream.isRunning) {
       await stream.start();
     }
 
-    // Pre-initialize standalone YOLO model for external inference
-    if (_carlaYolo == null || !_isCarlaYoloInitialized) {
+    if (!_isDisposed && (_carlaYolo == null || !_isCarlaYoloInitialized)) {
       try {
         _carlaYolo = YOLO(modelPath: 'yolo26n', task: YOLOTask.detect);
         await _carlaYolo!.loadModel();
-        _isCarlaYoloInitialized = true;
+        if (!_isDisposed) _isCarlaYoloInitialized = true;
       } catch (e) {
         debugPrint('Error loading standalone YOLO model: $e');
       }
@@ -425,15 +491,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   Future<void> _switchToPhoneCamera() async {
     final riskManager = context.read<RiskManager>();
+    riskManager.inferenceScheduler.applyProfile(InferenceScheduleProfile.physical);
+    riskManager.resetTracking();
+    _overlayNotifier.value = const _OverlayFrameState();
     setState(() {
       _perceptionSource = PerceptionSource.phoneCamera;
-      _carlaDetections = [];
       _lastProcessedSequence = null;
       _isProcessingCarlaFrame = false;
     });
-    // Clear tracking history
-    riskManager.resetTracking();
-    // Resume physical camera
     try {
       await _yoloController.resume();
     } catch (e) {
@@ -452,22 +517,71 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             child: _buildPhysicalCameraFeed(),
           ),
           if (_perceptionSource == PerceptionSource.phoneCamera)
-            IgnorePointer(
-              child: Consumer<RiskManager>(
-                builder: (context, rm, _) => CustomPaint(
-                  painter: RoadHazardOverlayPainter(
-                    trafficDetections: const [],
-                    trackedObjects: rm.currentTracks,
-                    roadDetections: _latestRoadDetections,
-                    trackedRoadHazards: rm.currentRoadTracks,
-                    sourceSize: Size.zero,
-                    roadRoiBottomFraction: _roadDetector.roiBottomFraction,
+            Positioned.fill(
+              child: IgnorePointer(
+                child: RepaintBoundary(
+                  child: ValueListenableBuilder<_OverlayFrameState>(
+                    valueListenable: _overlayNotifier,
+                    builder: (context, overlay, _) =>
+                        Selector<RiskManager, OverlayMode>(
+                      selector: (_, rm) => rm.overlayMode,
+                      builder: (context, mode, _) {
+                        final rm = context.read<RiskManager>();
+                        return CustomPaint(
+                          painter: RoadHazardOverlayPainter(
+                            trafficDetections: const [],
+                            trackedObjects: rm.currentTracks,
+                            roadDetections: overlay.roadDetections,
+                            trackedRoadHazards: rm.currentRoadTracks,
+                            sourceSize: Size.zero,
+                            roadRoiBottomFraction: _roadDetector.roiBottomFraction,
+                            overlayMode: mode,
+                            diagnosticsBanner: overlay.diagnosticsBanner,
+                            revision: overlay.revision,
+                          ),
+                        );
+                      },
+                    ),
                   ),
                 ),
               ),
             ),
           if (_perceptionSource == PerceptionSource.carlaVirtualCamera)
             _buildCarlaVirtualCameraFeed(),
+          Positioned(
+            top: 10,
+            right: 10,
+            child: Selector<RiskManager, OverlayMode>(
+              selector: (_, rm) => rm.overlayMode,
+              builder: (context, mode, _) {
+                final isDiag = mode == OverlayMode.diagnostics;
+                return GestureDetector(
+                  onTap: () {
+                    context.read<RiskManager>().overlayMode =
+                        isDiag ? OverlayMode.driver : OverlayMode.diagnostics;
+                  },
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                    decoration: BoxDecoration(
+                      color: Colors.black.withValues(alpha: 0.55),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: isDiag ? Colors.cyanAccent : Colors.white24,
+                      ),
+                    ),
+                    child: Text(
+                      isDiag ? 'DIAG' : 'DRIVER',
+                      style: TextStyle(
+                        color: isDiag ? Colors.cyanAccent : Colors.white70,
+                        fontSize: 10,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
         ],
       ),
     );
@@ -496,7 +610,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         }
       },
       onStreamingData: (data) {
-        if (!mounted || _perceptionSource != PerceptionSource.phoneCamera) return;
+        if (_isDisposed || !mounted || _perceptionSource != PerceptionSource.phoneCamera) {
+          return;
+        }
         final now = DateTime.now();
         final rawList = data['detections'] as List<dynamic>? ?? const [];
         final mappedDetections = <DetectedObject>[];
@@ -517,6 +633,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           }
         }
         final riskManager = context.read<RiskManager>();
+        final frameMeta =
+            riskManager.perceptionCoordinator.nextPhoneFrame(capturedAt: now);
         final procMs = (data['processingTimeMs'] as num?)?.toInt() ?? 0;
         if (procMs > 0) {
           riskManager.inferenceScheduler.recordTrafficInference(
@@ -524,15 +642,28 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             now: now,
           );
         }
-        riskManager.updateDetections(mappedDetections, observationTime: now);
+        riskManager.updateDetections(
+          mappedDetections,
+          frameMeta: frameMeta,
+          observationTime: now,
+        );
 
         final origBytes = data['originalImage'];
         if (origBytes is Uint8List &&
             origBytes.isNotEmpty &&
-            riskManager.inferenceScheduler
-                .shouldRunRoadInferenceNext(roadBusy: _roadDetector.isBusy)) {
-          unawaited(_scheduleRoadHazardInference(origBytes, observationTime: now));
+            riskManager.inferenceScheduler.shouldRunRoadInferenceNext(
+              roadBusy: _roadDetector.isBusy,
+              now: now,
+            )) {
+          unawaited(_scheduleRoadHazardInference(
+            origBytes,
+            frameMeta: frameMeta,
+            expectedSource: PerceptionSource.phoneCamera,
+          ));
         }
+        _overlayNotifier.value = _overlayNotifier.value.copyWith(
+          revision: _overlayNotifier.value.revision + 1,
+        );
       },
     );
   }
@@ -549,67 +680,19 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Widget _buildCarlaVirtualCameraFeed() {
-    return Consumer<CarlaCameraStreamService>(
-      builder: (context, streamService, _) {
-        final frame = streamService.latestFrame;
-        final status = streamService.status;
+    return Selector<CarlaCameraStreamService,
+        ({CarlaVideoFrame? frame, CarlaStreamStatus status, int port})>(
+      selector: (_, s) => (frame: s.latestFrame, status: s.status, port: s.port),
+      shouldRebuild: (prev, next) =>
+          prev.status != next.status ||
+          prev.frame?.sequenceNumber != next.frame?.sequenceNumber ||
+          prev.frame?.sourceGeneration != next.frame?.sourceGeneration,
+      builder: (context, streamState, _) {
+        final frame = streamState.frame;
+        final status = streamState.status;
 
-        Widget content;
-        if (frame != null) {
-          content = Stack(
-            fit: StackFit.expand,
-            children: [
-              Image.memory(
-                frame.imageBytes,
-                fit: BoxFit.cover,
-                gaplessPlayback: true,
-              ),
-              Consumer<RiskManager>(
-                builder: (context, rm, _) {
-                  final showBoxes = status == CarlaStreamStatus.connected && !frame.isStale;
-                  return CustomPaint(
-                    painter: RoadHazardOverlayPainter(
-                      trafficDetections: showBoxes ? _carlaDetections : const [],
-                      trackedObjects: showBoxes ? rm.currentTracks : const [],
-                      roadDetections: showBoxes ? _latestRoadDetections : const [],
-                      trackedRoadHazards: showBoxes ? rm.currentRoadTracks : const [],
-                      sourceSize: Size(frame.width.toDouble(), frame.height.toDouble()),
-                      roadRoiBottomFraction: _roadDetector.roiBottomFraction,
-                    ),
-                  );
-                },
-              ),
-              if (status == CarlaStreamStatus.stale)
-                Positioned(
-                  top: 12,
-                  left: 12,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                    decoration: BoxDecoration(
-                      color: Colors.redAccent.withValues(alpha: 0.85),
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: const Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(Icons.warning_amber, size: 14, color: Colors.white),
-                        SizedBox(width: 4),
-                        Text(
-                          'CARLA CAMERA DATA STALE (>2s)',
-                          style: TextStyle(
-                            color: Colors.white,
-                            fontSize: 11,
-                            fontWeight: FontWeight.bold,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-            ],
-          );
-        } else {
-          content = Container(
+        if (frame == null) {
+          return Container(
             color: const Color(0xFF10141A),
             child: Center(
               child: Padding(
@@ -639,7 +722,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                     ),
                     const SizedBox(height: 6),
                     Text(
-                      'Listening on port ${streamService.port}\nadb forward tcp:${streamService.port} tcp:${streamService.port}',
+                      'Listening on port ${streamState.port}\nadb forward tcp:${streamState.port} tcp:${streamState.port}',
                       textAlign: TextAlign.center,
                       style: const TextStyle(
                         color: Colors.white60,
@@ -654,7 +737,82 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           );
         }
 
-        return content;
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            RepaintBoundary(
+              child: Image.memory(
+                frame.imageBytes,
+                fit: BoxFit.cover,
+                gaplessPlayback: true,
+              ),
+            ),
+            Positioned.fill(
+              child: IgnorePointer(
+                child: RepaintBoundary(
+                  child: ValueListenableBuilder<_OverlayFrameState>(
+                    valueListenable: _overlayNotifier,
+                    builder: (context, overlay, _) =>
+                        Selector<RiskManager, OverlayMode>(
+                      selector: (_, rm) => rm.overlayMode,
+                      builder: (context, mode, _) {
+                        final rm = context.read<RiskManager>();
+                        final showBoxes =
+                            status == CarlaStreamStatus.connected && !frame.isStale;
+                        return CustomPaint(
+                          painter: RoadHazardOverlayPainter(
+                            trafficDetections:
+                                showBoxes ? overlay.carlaTraffic : const [],
+                            trackedObjects: showBoxes ? rm.currentTracks : const [],
+                            roadDetections:
+                                showBoxes ? overlay.roadDetections : const [],
+                            trackedRoadHazards:
+                                showBoxes ? rm.currentRoadTracks : const [],
+                            sourceSize: Size(
+                              frame.width.toDouble(),
+                              frame.height.toDouble(),
+                            ),
+                            roadRoiBottomFraction: _roadDetector.roiBottomFraction,
+                            overlayMode: mode,
+                            diagnosticsBanner: overlay.diagnosticsBanner,
+                            revision: overlay.revision,
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            if (status == CarlaStreamStatus.stale)
+              Positioned(
+                top: 12,
+                left: 12,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: Colors.redAccent.withValues(alpha: 0.85),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(Icons.warning_amber, size: 14, color: Colors.white),
+                      const SizedBox(width: 4),
+                      Text(
+                        'CARLA CAMERA DATA STALE (>${CarlaCameraStreamService.cameraStaleThreshold.inSeconds}s)',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 11,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+          ],
+        );
       },
     );
   }
@@ -1145,10 +1303,40 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Widget _buildRiskStatusRing({required bool isLandscape}) {
-    return Consumer<RiskManager>(
-      builder: (context, riskManager, child) {
-        final assessment = riskManager.currentAssessment;
-        final ctx = riskManager.contextVector;
+    return RepaintBoundary(
+      child: Selector<
+          RiskManager,
+          ({
+            RiskAssessment assessment,
+            bool voiceEnabled,
+            double roadScore,
+            bool hasSpeed,
+            bool closing,
+          })>(
+        selector: (_, rm) => (
+          assessment: rm.currentAssessment,
+          voiceEnabled: rm.voiceAlertsEnabled,
+          roadScore: rm.currentAssessment.roadSafetyScore,
+          hasSpeed: rm.contextVector.currentSpeed != null,
+          closing: rm.contextVector.isClosingIn,
+        ),
+        shouldRebuild: (prev, next) =>
+            prev.voiceEnabled != next.voiceEnabled ||
+            prev.roadScore != next.roadScore ||
+            prev.hasSpeed != next.hasSpeed ||
+            prev.closing != next.closing ||
+            prev.assessment.level != next.assessment.level ||
+            prev.assessment.whatHappened != next.assessment.whatHappened ||
+            prev.assessment.recommendation != next.assessment.recommendation ||
+            prev.assessment.isStale != next.assessment.isStale ||
+            prev.assessment.dataQualityStatus != next.assessment.dataQualityStatus ||
+            prev.assessment.explanation?.title != next.assessment.explanation?.title ||
+            prev.assessment.advisories.length != next.assessment.advisories.length ||
+            prev.assessment.contextModifiers.length != next.assessment.contextModifiers.length,
+        builder: (context, state, child) {
+          final riskManager = context.read<RiskManager>();
+          final assessment = state.assessment;
+          final ctx = riskManager.contextVector;
         final vehicleProximity = ctx.closestVehicleDistance < 0.2
             ? 'Very near'
             : ctx.closestVehicleDistance < 0.5
@@ -1191,16 +1379,43 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   Icon(_riskIcon(assessment.level), color: Colors.white, size: isLandscape ? 18 : 22),
                   const SizedBox(width: 6),
                   Expanded(
-                    child: Text(
-                      _riskTitle(assessment.level),
-                      style: TextStyle(
-                        color: Colors.white,
-                        fontSize: isLandscape ? 14 : 16,
-                        fontWeight: FontWeight.w900,
-                        letterSpacing: 0.5,
-                      ),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
+                    child: Row(
+                      children: [
+                        Flexible(
+                          child: Text(
+                            _riskTitle(assessment.level),
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontSize: isLandscape ? 14 : 16,
+                              fontWeight: FontWeight.w900,
+                              letterSpacing: 0.5,
+                            ),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                        if (assessment.hasHazard &&
+                            (assessment.explanation?.title.isNotEmpty ?? false)) ...[
+                          const SizedBox(width: 8),
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                            decoration: BoxDecoration(
+                              color: Colors.black38,
+                              borderRadius: BorderRadius.circular(6),
+                            ),
+                            child: Text(
+                              assessment.explanation!.title,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 11,
+                                fontWeight: FontWeight.w700,
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        ],
+                      ],
                     ),
                   ),
                   const SizedBox(width: 6),
@@ -1248,14 +1463,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               ),
               const SizedBox(height: 5),
               Text(
-                'What happened: ${assessment.whatHappened}',
+                assessment.explanation?.visualMessage ?? assessment.whatHappened,
                 style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w600),
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
               ),
               const SizedBox(height: 2),
               Text(
-                'Advice: ${assessment.recommendation}',
+                'Action: ${assessment.explanation?.recommendedAction ?? assessment.recommendation}',
                 style: const TextStyle(color: Colors.yellowAccent, fontSize: 12, fontWeight: FontWeight.bold),
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
@@ -1335,6 +1550,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           ),
         );
       },
+    ),
     );
   }
 

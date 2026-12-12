@@ -16,6 +16,7 @@ import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.PluginRegistry // Added for RequestPermissionsResultListener
 import java.io.ByteArrayOutputStream
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -35,8 +36,10 @@ class YOLOPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandler
   private lateinit var binaryMessenger: io.flutter.plugin.common.BinaryMessenger
   private lateinit var pluginScope: CoroutineScope
   private val instanceManager = YOLOInstanceManager()
+  @Volatile private var isAttached = false
 
   override fun onAttachedToEngine(@NonNull flutterPluginBinding: FlutterPlugin.FlutterPluginBinding) {
+    isAttached = true
     pluginScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     // Store application context and binary messenger for later use
     applicationContext = flutterPluginBinding.applicationContext
@@ -86,6 +89,7 @@ class YOLOPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandler
   }
 
   override fun onDetachedFromEngine(@NonNull binding: FlutterPlugin.FlutterPluginBinding) {
+    isAttached = false
     methodChannel.setMethodCallHandler(null)
     instanceChannels.values.forEach { it.setMethodCallHandler(null) }
     instanceChannels.clear()
@@ -190,227 +194,218 @@ class YOLOPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandler
       }
 
       "predictSingleImage" -> {
-        try {
-          val args = call.arguments as? Map<*, *>
-          val imageData = args?.get("image") as? ByteArray
-          val confidenceThreshold = args?.get("confidenceThreshold") as? Double
-          val iouThreshold = args?.get("iouThreshold") as? Double
-          val instanceId = args?.get("instanceId") as? String ?: "default"
+        val args = call.arguments as? Map<*, *>
+        val imageData = args?.get("image") as? ByteArray
+        val confidenceThreshold = args?.get("confidenceThreshold") as? Double
+        val iouThreshold = args?.get("iouThreshold") as? Double
+        val instanceId = args?.get("instanceId") as? String ?: "default"
 
-          if (imageData == null) {
-            result.error("bad_args", "No image data", null)
-            return
-          }
-          
-          // Convert byte array to bitmap
-          val bitmap = BitmapFactory.decodeByteArray(imageData, 0, imageData.size)
-          if (bitmap == null) {
-            result.error("image_error", "Failed to decode image", null)
-            return
-          }
+        if (imageData == null) {
+          result.error("bad_args", "No image data", null)
+          return
+        }
 
+        pluginScope.launch {
           try {
-            // Run inference using instance manager
-            val yoloResult = instanceManager.predict(
-              instanceId = instanceId,
-              bitmap = bitmap,
-              confidenceThreshold = confidenceThreshold?.toFloat(),
-              iouThreshold = iouThreshold?.toFloat()
-            )
-  
-            if (yoloResult == null) {
-              result.error("MODEL_NOT_LOADED", "Model has not been loaded. Call loadModel() first.", null)
-              return
-            }
-  
-            // Create response
-            val response = HashMap<String, Any>()
-            
-            // Get image dimensions for normalization
-            val imageWidth = bitmap.width.toFloat()
-            val imageHeight = bitmap.height.toFloat()
-            
-            // Convert boxes to map for Flutter
-            response["boxes"] = yoloResult.boxes.map { box ->
-              mapOf(
-                "x1" to box.xywh.left,
-                "y1" to box.xywh.top,
-                "x2" to box.xywh.right,
-                "y2" to box.xywh.bottom,
-                "x1_norm" to box.xywh.left / imageWidth,
-                "y1_norm" to box.xywh.top / imageHeight,
-                "x2_norm" to box.xywh.right / imageWidth,
-                "y2_norm" to box.xywh.bottom / imageHeight,
-                "classIndex" to box.index,
-                "class" to box.cls,
-                "className" to box.cls, // Add className for compatibility with YOLOResult
-                "confidence" to box.conf
-              )
-            }
-            
-            // Include image size and runtime performance telemetry in response
-            response["imageSize"] = mapOf(
-              "width" to imageWidth.toInt(),
-              "height" to imageHeight.toInt()
-            )
-            response["accelerator"] = yoloResult.accelerator ?: "CPU"
-            response["inferenceMs"] = yoloResult.inferenceMs
-            response["processingTimeMs"] = yoloResult.speed
-            yoloResult.fps?.let { response["fps"] = it }
-            
-            // Get instance to check task type
-            val yolo = instanceManager.getInstance(instanceId)
-            
-            // Add task-specific data to response
-            when (yolo?.task) {
-              YOLOTask.SEGMENT -> {
-                // Include raw segmentation masks if available
-                yoloResult.masks?.let { masks ->
-                  // Send raw mask data for each detected instance
-                  val rawMasks = mutableListOf<List<List<Double>>>()
-                  for (instanceMask in masks.masks) {
-                    val mask2D = mutableListOf<List<Double>>()
-                    for (row in instanceMask) {
-                      mask2D.add(row.map { it.toDouble() })
-                    }
-                    rawMasks.add(mask2D)
-                  }
-                  response["masks"] = rawMasks
-                  
-                  // Also send PNG for backward compatibility (optional)
-                  masks.combinedMask?.let { combinedMask ->
-                    val stream = ByteArrayOutputStream()
-                    combinedMask.compress(Bitmap.CompressFormat.PNG, 90, stream)
-                    response["maskPng"] = stream.toByteArray()
-                  }
-                }
+            val outcome = withContext(Dispatchers.Default) {
+              if (!isAttached) {
+                return@withContext Triple("disposed", "Plugin detached before inference", null as HashMap<String, Any>?)
               }
-              YOLOTask.SEMANTIC -> {
-                yoloResult.semanticMask?.let { semanticMask ->
-                  response["semanticMask"] = mapOf(
-                    // Send the IntArray straight through: StandardMessageCodec encodes it as a compact Int32List and
-                    // the Dart decoder reads it unchanged, avoiding a per-frame boxing copy of the dense class map.
-                    "classMap" to semanticMask.classMap,
-                    "width" to semanticMask.width,
-                    "height" to semanticMask.height
+
+              val bitmap = BitmapFactory.decodeByteArray(imageData, 0, imageData.size)
+                ?: return@withContext Triple("image_error", "Failed to decode image", null as HashMap<String, Any>?)
+
+              try {
+                val yoloResult = instanceManager.predict(
+                  instanceId = instanceId,
+                  bitmap = bitmap,
+                  confidenceThreshold = confidenceThreshold?.toFloat(),
+                  iouThreshold = iouThreshold?.toFloat()
+                ) ?: return@withContext Triple(
+                  "MODEL_NOT_LOADED",
+                  "Model has not been loaded. Call loadModel() first.",
+                  null as HashMap<String, Any>?
+                )
+
+                val response = HashMap<String, Any>()
+                val imageWidth = bitmap.width.toFloat()
+                val imageHeight = bitmap.height.toFloat()
+
+                response["boxes"] = yoloResult.boxes.map { box ->
+                  mapOf(
+                    "x1" to box.xywh.left,
+                    "y1" to box.xywh.top,
+                    "x2" to box.xywh.right,
+                    "y2" to box.xywh.bottom,
+                    "x1_norm" to box.xywh.left / imageWidth,
+                    "y1_norm" to box.xywh.top / imageHeight,
+                    "x2_norm" to box.xywh.right / imageWidth,
+                    "y2_norm" to box.xywh.bottom / imageHeight,
+                    "classIndex" to box.index,
+                    "class" to box.cls,
+                    "className" to box.cls,
+                    "confidence" to box.conf
                   )
                 }
-              }
-              YOLOTask.DEPTH -> {
-                yoloResult.depthMap?.let { depthMap ->
-                  response["depthMap"] = mapOf(
-                    "values" to requireNotNull(depthMap.values),
-                    "width" to depthMap.width,
-                    "height" to depthMap.height,
-                    "minDepth" to depthMap.minDepth.toDouble(),
-                    "maxDepth" to depthMap.maxDepth.toDouble()
-                  )
-                }
-              }
-              YOLOTask.CLASSIFY -> {
-                yoloResult.probs?.let { probs ->
-                  val top5Count = minOf(
-                    probs.top5Indices.size,
-                    probs.top5Labels.size,
-                    probs.top5Confs.size
-                  )
-                  val top5List = (0 until top5Count).map { index ->
-                    val classIdx = probs.top5Indices[index]
-                    val name = probs.top5Labels[index]
-                    val conf = probs.top5Confs[index]
-                    mapOf(
-                      "class" to classIdx,
-                      "name" to name,
-                      "confidence" to conf.toDouble()
-                    )
-                  }
-  
-                  // Classification response following Results.summary() format
-                  // Reference: https://docs.ultralytics.com/reference/engine/results
-                  response["classification"] = mapOf(
-                    "name" to probs.top1Label,
-                    "class" to probs.top1Index,
-                    "confidence" to probs.top1Conf.toDouble(),
-                    "top5" to top5List
-                  )
-  
-                  // Populate boxes array for UI compatibility (full-image bounding box)
-                  response["boxes"] = listOf(
-                    mapOf(
-                      "class" to probs.top1Index,
-                      "name" to probs.top1Label,
-                      "classIndex" to probs.top1Index,
-                      "className" to probs.top1Label,
-                      "confidence" to probs.top1Conf.toDouble(),
-                      "x1" to 0.0,
-                      "y1" to 0.0,
-                      "x2" to imageWidth.toDouble(),
-                      "y2" to imageHeight.toDouble(),
-                      "x1_norm" to 0.0,
-                      "y1_norm" to 0.0,
-                      "x2_norm" to 1.0,
-                      "y2_norm" to 1.0
-                    )
-                  )
-                } ?: run {
-                  Log.w(TAG, "YOLOResult.probs is null for CLASSIFY task")
-                }
-              }
-              YOLOTask.POSE -> {
-                // Include pose keypoints if available
-                if (yoloResult.keypointsList.isNotEmpty()) {
-                  response["keypoints"] = yoloResult.keypointsList.map { keypoints ->
-                    mapOf(
-                      "coordinates" to keypoints.xy.mapIndexed { i, (x, y) ->
-                        mapOf("x" to x, "y" to y, "confidence" to keypoints.conf[i])
+
+                response["imageSize"] = mapOf(
+                  "width" to imageWidth.toInt(),
+                  "height" to imageHeight.toInt()
+                )
+                response["accelerator"] = yoloResult.accelerator ?: "CPU"
+                response["inferenceMs"] = yoloResult.inferenceMs
+                response["processingTimeMs"] = yoloResult.speed
+                yoloResult.fps?.let { response["fps"] = it }
+
+                val yolo = instanceManager.getInstance(instanceId)
+                when (yolo?.task) {
+                  YOLOTask.SEGMENT -> {
+                    yoloResult.masks?.let { masks ->
+                      val rawMasks = mutableListOf<List<List<Double>>>()
+                      for (instanceMask in masks.masks) {
+                        val mask2D = mutableListOf<List<Double>>()
+                        for (row in instanceMask) {
+                          mask2D.add(row.map { it.toDouble() })
+                        }
+                        rawMasks.add(mask2D)
                       }
-                    )
+                      response["masks"] = rawMasks
+
+                      masks.combinedMask?.let { combinedMask ->
+                        val stream = ByteArrayOutputStream()
+                        combinedMask.compress(Bitmap.CompressFormat.PNG, 90, stream)
+                        response["maskPng"] = stream.toByteArray()
+                      }
+                    }
                   }
-                }
-              }
-              YOLOTask.OBB -> {
-                // Include oriented bounding boxes if available
-                if (yoloResult.obb.isNotEmpty()) {
-                  response["obb"] = yoloResult.obb.map { obb ->
-                    val poly = obb.box.toPolygon(
-                      yoloResult.origShape.width.toFloat(),
-                      yoloResult.origShape.height.toFloat()
-                    )
-                    mapOf(
-                      "points" to poly.map { mapOf("x" to it.x, "y" to it.y) },
-                      "angle" to obb.box.angle,
-                      "classIndex" to obb.index,
-                      "class" to obb.cls,
-                      "confidence" to obb.confidence
-                    )
+                  YOLOTask.SEMANTIC -> {
+                    yoloResult.semanticMask?.let { semanticMask ->
+                      response["semanticMask"] = mapOf(
+                        "classMap" to semanticMask.classMap,
+                        "width" to semanticMask.width,
+                        "height" to semanticMask.height
+                      )
+                    }
                   }
+                  YOLOTask.DEPTH -> {
+                    yoloResult.depthMap?.let { depthMap ->
+                      response["depthMap"] = mapOf(
+                        "values" to requireNotNull(depthMap.values),
+                        "width" to depthMap.width,
+                        "height" to depthMap.height,
+                        "minDepth" to depthMap.minDepth.toDouble(),
+                        "maxDepth" to depthMap.maxDepth.toDouble()
+                      )
+                    }
+                  }
+                  YOLOTask.CLASSIFY -> {
+                    yoloResult.probs?.let { probs ->
+                      val top5Count = minOf(
+                        probs.top5Indices.size,
+                        probs.top5Labels.size,
+                        probs.top5Confs.size
+                      )
+                      val top5List = (0 until top5Count).map { index ->
+                        mapOf(
+                          "class" to probs.top5Indices[index],
+                          "name" to probs.top5Labels[index],
+                          "confidence" to probs.top5Confs[index].toDouble()
+                        )
+                      }
+
+                      response["classification"] = mapOf(
+                        "name" to probs.top1Label,
+                        "class" to probs.top1Index,
+                        "confidence" to probs.top1Conf.toDouble(),
+                        "top5" to top5List
+                      )
+
+                      response["boxes"] = listOf(
+                        mapOf(
+                          "class" to probs.top1Index,
+                          "name" to probs.top1Label,
+                          "classIndex" to probs.top1Index,
+                          "className" to probs.top1Label,
+                          "confidence" to probs.top1Conf.toDouble(),
+                          "x1" to 0.0,
+                          "y1" to 0.0,
+                          "x2" to imageWidth.toDouble(),
+                          "y2" to imageHeight.toDouble(),
+                          "x1_norm" to 0.0,
+                          "y1_norm" to 0.0,
+                          "x2_norm" to 1.0,
+                          "y2_norm" to 1.0
+                        )
+                      )
+                    } ?: run {
+                      Log.w(TAG, "YOLOResult.probs is null for CLASSIFY task")
+                    }
+                  }
+                  YOLOTask.POSE -> {
+                    if (yoloResult.keypointsList.isNotEmpty()) {
+                      response["keypoints"] = yoloResult.keypointsList.map { keypoints ->
+                        mapOf(
+                          "coordinates" to keypoints.xy.mapIndexed { i, (x, y) ->
+                            mapOf("x" to x, "y" to y, "confidence" to keypoints.conf[i])
+                          }
+                        )
+                      }
+                    }
+                  }
+                  YOLOTask.OBB -> {
+                    if (yoloResult.obb.isNotEmpty()) {
+                      response["obb"] = yoloResult.obb.map { obb ->
+                        val poly = obb.box.toPolygon(
+                          yoloResult.origShape.width.toFloat(),
+                          yoloResult.origShape.height.toFloat()
+                        )
+                        mapOf(
+                          "points" to poly.map { mapOf("x" to it.x, "y" to it.y) },
+                          "angle" to obb.box.angle,
+                          "classIndex" to obb.index,
+                          "class" to obb.cls,
+                          "confidence" to obb.confidence
+                        )
+                      }
+                    }
+                  }
+                  else -> {}
                 }
+
+                yoloResult.annotatedImage?.let { annotated ->
+                  val stream = ByteArrayOutputStream()
+                  annotated.compress(Bitmap.CompressFormat.JPEG, 90, stream)
+                  response["annotatedImage"] = stream.toByteArray()
+                  if (annotated !== bitmap) annotated.recycle()
+                }
+
+                response["speed"] = yoloResult.speed
+                response["preMs"] = yoloResult.preMs
+                response["inferenceMs"] = yoloResult.inferenceMs
+                response["postMs"] = yoloResult.postMs
+                yoloResult.accelerator?.let { response["accelerator"] = it }
+
+                Triple(null as String?, null as String?, response)
+              } finally {
+                bitmap.recycle()
               }
-              else -> {} // DETECT is handled by boxes
             }
-            
-            // Include annotated image in response
-            yoloResult.annotatedImage?.let { annotated ->
-              val stream = ByteArrayOutputStream()
-              annotated.compress(Bitmap.CompressFormat.JPEG, 90, stream)
-              response["annotatedImage"] = stream.toByteArray()
-              if (annotated !== bitmap) annotated.recycle()
+
+            if (!isAttached) return@launch
+            val (errCode, errMsg, payload) = outcome
+            if (payload != null) {
+              result.success(payload)
+            } else {
+              result.error(errCode ?: "prediction_error", errMsg ?: "Prediction failed", null)
             }
-  
-            // Include timing: total speed plus the pre/inference/post breakdown
-            response["speed"] = yoloResult.speed
-            response["preMs"] = yoloResult.preMs
-            response["inferenceMs"] = yoloResult.inferenceMs
-            response["postMs"] = yoloResult.postMs
-            yoloResult.accelerator?.let { response["accelerator"] = it }
-  
-            result.success(response)
-          } finally {
-            bitmap.recycle()
+          } catch (e: CancellationException) {
+            Log.d(TAG, "predictSingleImage cancelled during plugin teardown")
+          } catch (e: Exception) {
+            Log.e(TAG, "Error during prediction", e)
+            if (isAttached) {
+              result.error("prediction_error", "Error during prediction: ${e.message}", null)
+            }
           }
-        } catch (e: Exception) {
-          Log.e(TAG, "Error during prediction", e)
-          result.error("prediction_error", "Error during prediction: ${e.message}", null)
         }
       }
 

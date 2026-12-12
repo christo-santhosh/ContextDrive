@@ -78,8 +78,11 @@ class CarlaTelemetry {
           ? sqrt(gyroX! * gyroX! + gyroY! * gyroY! + gyroZ! * gyroZ!)
           : 0.0;
 
-  bool get isStale =>
-      DateTime.now().difference(receivedAt).inMilliseconds > 1000;
+  bool isStaleAt([DateTime? now]) =>
+      (now ?? DateTime.now()).difference(receivedAt) >
+      CarlaDemoService.telemetryStaleThreshold;
+
+  bool get isStale => isStaleAt();
 }
 
 /// A lightweight HTTP server that receives telemetry from CARLA or the demo controller.
@@ -120,6 +123,7 @@ class CarlaDemoService extends ChangeNotifier {
   Timer? _watchdogTimer;
 
   static const int port = 8080;
+  static const Duration telemetryStaleThreshold = Duration(milliseconds: 1000);
 
   Future<void> _detectLocalIp() async {
     try {
@@ -211,12 +215,13 @@ class CarlaDemoService extends ChangeNotifier {
       _connectionStatus = CarlaConnectionStatus.listening;
       _statusMessage = 'Listening on $_localIp:$port';
     } else {
+      final staleThresholdMs = telemetryStaleThreshold.inMilliseconds;
       final packetAgeMs = now.difference(_lastPacketReceivedAt!).inMilliseconds;
-      if (packetAgeMs > 1000) {
+      if (packetAgeMs > staleThresholdMs) {
         _connectionStatus = CarlaConnectionStatus.disconnected;
-        _statusMessage = 'CARLA Disconnected (>1s timeout)';
+        _statusMessage = 'CARLA Disconnected (>${telemetryStaleThreshold.inSeconds}s timeout)';
       } else if (_lastSimProgressAt != null &&
-          now.difference(_lastSimProgressAt!).inMilliseconds > 1000) {
+          now.difference(_lastSimProgressAt!).inMilliseconds > staleThresholdMs) {
         _connectionStatus = CarlaConnectionStatus.paused;
         _statusMessage = 'CARLA Paused (clock stopped)';
       } else {

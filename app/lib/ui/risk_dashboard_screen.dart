@@ -167,9 +167,20 @@ class RiskDashboardScreen extends StatelessWidget {
                         borderRadius: BorderRadius.circular(10),
                         border: Border.all(color: Colors.cyanAccent.withValues(alpha: 0.3)),
                       ),
-                      child: Text(
-                        tempo.explanation!.summary,
-                        style: const TextStyle(color: Colors.white, fontSize: 12.5),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            tempo.explanation!.summary,
+                            style: const TextStyle(color: Colors.white, fontSize: 12.5),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            'Norm closure: ${tempo.explanation!.closureRateNormalizedPerSec.toStringAsFixed(2)}/s  •  '
+                            'Det. conf: ${(tempo.explanation!.meanConfidence * 100).toStringAsFixed(0)}%',
+                            style: const TextStyle(color: Colors.white60, fontSize: 11),
+                          ),
+                        ],
                       ),
                     ),
                   ],
@@ -428,7 +439,7 @@ class RiskDashboardScreen extends StatelessWidget {
           ),
           const SizedBox(height: 4),
           Text(
-            assessment.roadSummary,
+            road.conditionExplanation?.visualMessage ?? assessment.roadSummary,
             maxLines: 3,
             overflow: TextOverflow.ellipsis,
             style: const TextStyle(color: Colors.white54, fontSize: 11),

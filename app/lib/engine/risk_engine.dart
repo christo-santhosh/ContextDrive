@@ -1,6 +1,9 @@
+import '../managers/overspeed_monitor.dart';
 import '../models/context_vector.dart';
 import '../models/road_hazard.dart';
 import '../services/imu_service.dart';
+import 'alert_explanation_generator.dart';
+import 'roadguard_risk_engine.dart';
 import 'temporal_risk_memory.dart';
 
 class _Candidate {
@@ -12,6 +15,12 @@ class _Candidate {
     required this.why,
     required this.action,
     required this.evidence,
+    this.title,
+    this.hazardClass,
+    this.tempoEntity,
+    this.tempoInteraction,
+    this.tempoStructured,
+    this.roadAssessment,
   });
 
   final RiskLevel severity;
@@ -21,6 +30,12 @@ class _Candidate {
   final String why;
   final String action;
   final List<String> evidence;
+  final String? title;
+  final String? hazardClass;
+  final TemporalEntityState? tempoEntity;
+  final TemporalInteractionState? tempoInteraction;
+  final StructuredTrafficExplanation? tempoStructured;
+  final RoadHazardAssessment? roadAssessment;
 }
 
 /// Unified deterministic explainable risk engine combining:
@@ -38,6 +53,14 @@ class RiskEngine {
 
     if (!context.telemetryFresh) quality.add('Telemetry is stale or disconnected');
     if (!context.visualDataFresh) quality.add('Camera perception stale or unavailable');
+    if (context.roadAvailability == PerceptionAvailability.initializing) {
+      quality.add('Road perception initializing');
+    } else if (context.roadAvailability == PerceptionAvailability.unavailable) {
+      quality.add('Road hazard model unavailable');
+    } else if (!context.roadDataFresh ||
+        context.roadAvailability == PerceptionAvailability.stale) {
+      quality.add('Road perception stale');
+    }
     if (hasSpeed) {
       quality.add('Speed current');
       modifiers.add('Speed ${context.currentSpeed!.toStringAsFixed(0)} km/h');
@@ -108,9 +131,18 @@ class RiskEngine {
     final excess = hasSpeed && context.currentSpeedLimit != null
         ? context.currentSpeed! - context.currentSpeedLimit!
         : null;
-    final speeding = excess != null && excess > RiskThresholds.speedLimitModerateExcessKmh;
-    final significantSpeeding =
-        excess != null && excess > RiskThresholds.speedLimitHighExcessKmh;
+    final band = context.persistentOverspeedBand;
+    final bool speeding;
+    final bool significantSpeeding;
+    if (band != null) {
+      speeding = band != OverspeedBand.none;
+      significantSpeeding =
+          band == OverspeedBand.warning || band == OverspeedBand.critical;
+    } else {
+      speeding = excess != null && excess > RiskThresholds.speedLimitModerateExcessKmh;
+      significantSpeeding =
+          excess != null && excess > RiskThresholds.speedLimitHighExcessKmh;
+    }
 
     if (veryNear &&
         context.isClosingIn &&
@@ -120,6 +152,7 @@ class RiskEngine {
         severity: RiskLevel.critical,
         domain: 'traffic',
         name: 'Close closing vehicle during hard braking in adverse conditions',
+        title: 'Critical Traffic Braking',
         what: 'Strong deceleration was detected while a visually very close vehicle was closing in under adverse conditions.',
         why: 'The forward visual buffer is reducing while braking and visibility or weather conditions may reduce the available margin.',
         action: 'Focus on the road ahead, brake smoothly if safe, and increase following distance.',
@@ -136,6 +169,7 @@ class RiskEngine {
         severity: RiskLevel.high,
         domain: 'traffic',
         name: 'Rapid optical approach at close range',
+        title: 'Close Vehicle Approaching',
         what: 'A visually very close tracked vehicle is growing in view.',
         why: 'The forward visual buffer appears minimal and is reducing.',
         action: 'Increase following distance immediately when safe.',
@@ -150,6 +184,7 @@ class RiskEngine {
         severity: near ? RiskLevel.high : RiskLevel.moderate,
         domain: 'motion',
         name: near ? 'Hard braking near tracked traffic' : 'Hard braking',
+        title: near ? 'Hard Braking Near Traffic' : 'Hard Braking',
         what: near
             ? 'Strong deceleration was detected while a tracked vehicle is visually close.'
             : 'Strong deceleration was detected.',
@@ -173,6 +208,7 @@ class RiskEngine {
         name: elevated
             ? 'Rapid acceleration with speed or visibility context'
             : 'Rapid acceleration',
+        title: 'Rapid Acceleration',
         what:
             'Strong forward acceleration was detected${speeding ? ' while above the configured speed limit' : poorVisibility ? ' under poor visibility' : ''}.',
         why: elevated
@@ -240,26 +276,52 @@ class RiskEngine {
         severity: RiskLevel.moderate,
         domain: 'environment',
         name: 'High speed in poor visibility',
+        title: 'Poor Visibility Speed',
+        hazardClass: 'Poor Visibility',
         what: 'Speed exceeds 80 km/h while poor visibility is indicated.',
         why: 'Reduced visibility can reduce the time available to identify and respond to hazards.',
         action: 'Reduce speed to match visibility conditions.',
         evidence: ['Speed exceeds 80 km/h', 'Poor visibility context active'],
       ));
     }
-    if (speeding) {
-      final severe = significantSpeeding && adverse;
+    if (speeding && excess != null) {
+      final lowConfidenceOsm = (context.speedLimitSource == 'osm_overpass') &&
+          (context.speedLimitConfidence ?? 1.0) < 0.60;
+      final RiskLevel overspeedSeverity;
+      if (lowConfidenceOsm) {
+        overspeedSeverity = RiskLevel.moderate;
+      } else if (band == OverspeedBand.critical) {
+        overspeedSeverity = RiskLevel.critical;
+      } else if (band == OverspeedBand.warning || (significantSpeeding && adverse)) {
+        overspeedSeverity = RiskLevel.high;
+      } else {
+        overspeedSeverity = RiskLevel.moderate;
+      }
+      final severe = overspeedSeverity == RiskLevel.high || overspeedSeverity == RiskLevel.critical;
+      final sourceNote = context.speedLimitSource == 'osm_overpass'
+          ? 'OpenStreetMap advisory limit'
+          : 'configured limit';
       candidates.add(_Candidate(
-        severity: severe ? RiskLevel.high : RiskLevel.moderate,
+        severity: overspeedSeverity,
         domain: 'environment',
-        name: severe ? 'Significant speeding in adverse conditions' : 'Speed limit exceeded',
+        name: overspeedSeverity == RiskLevel.critical
+            ? 'Critical speeding'
+            : (severe ? 'Significant speeding in adverse conditions' : 'Speed limit exceeded'),
+        title: overspeedSeverity == RiskLevel.critical
+            ? 'Excessive Speed'
+            : (severe ? 'Speeding in Adverse Conditions' : 'Speed Limit Exceeded'),
+        hazardClass: 'Speeding',
         what:
-            'Speed is ${context.currentSpeed!.toStringAsFixed(0)} km/h against a configured ${context.currentSpeedLimit} km/h limit${context.isRaining ? ' while rain is reported' : ''}.',
+            'Speed is ${context.currentSpeed!.toStringAsFixed(0)} km/h against $sourceNote of ${context.currentSpeedLimit} km/h${context.isRaining ? ' while rain is reported' : ''}.',
         why: severe
-            ? 'A significant speed-limit excess combined with adverse conditions reduces the available response margin.'
-            : 'Traveling above the configured road speed limit reduces the available response margin.',
+            ? 'Sustained excess speed${adverse ? ' combined with adverse conditions' : ''} reduces the available response margin.'
+            : 'Traveling above the $sourceNote reduces the available response margin.',
         action:
             'Reduce speed to ${context.currentSpeedLimit} km/h and allow additional following distance.',
-        evidence: ['Speed exceeds configured limit by ${excess.toStringAsFixed(0)} km/h'],
+        evidence: [
+          'Speed exceeds limit by ${excess.toStringAsFixed(0)} km/h',
+          if (context.speedLimitSource != null) 'Source: ${context.speedLimitSource}',
+        ],
       ));
     }
 
@@ -301,6 +363,9 @@ class RiskEngine {
           name: isVru
               ? 'Vulnerable road user approaching'
               : 'Temporal collision anticipation',
+          tempoEntity: ent,
+          tempoInteraction: inter,
+          tempoStructured: tempo.explanation,
           what: expSummary,
           why:
               'TempoRisk geometric-mean fusion across closure rate, box expansion, and persistence (${inter?.persistenceFrames ?? 0} frames) indicates sustained approach.',
@@ -358,6 +423,7 @@ class RiskEngine {
           severity: roadLevel,
           domain: 'road',
           name: title,
+          roadAssessment: road,
           what: road.summaryMessage,
           why:
               'Safety score ${roadSafety.toStringAsFixed(0)}/100 ($roadCat). ${road.evidenceReasons.join("; ")}',
@@ -381,6 +447,7 @@ class RiskEngine {
         severity: RiskLevel.moderate,
         domain: 'motion',
         name: 'Sharp turning maneuver',
+        title: 'Sharp Turning',
         what:
             'High angular rate detected (${sensor.gyroMagnitudeRadSec.toStringAsFixed(2)} rad/s).',
         why: 'Abrupt steering or rotational movement reduces lateral tire margin.',
@@ -405,6 +472,7 @@ class RiskEngine {
         ? AssessmentDataQuality.stale
         : (!hasSpeed ||
                 !context.visualDataFresh ||
+                !context.roadDataFresh ||
                 !context.isWeatherAvailable ||
                 context.visibilityAssessment == VisibilityAssessment.unknown ||
                 context.daylightCondition == DaylightCondition.unknown)
@@ -424,6 +492,12 @@ class RiskEngine {
 
     if (candidates.isEmpty) {
       final limited = dataStatus != AssessmentDataQuality.good;
+      final what = limited
+          ? 'No configured hazard rule is currently triggered, but some inputs are limited.'
+          : 'No configured risk rule is currently triggered by the available inputs.';
+      final action = limited
+          ? 'Drive with caution while assistance inputs are limited.'
+          : 'Continue driving safely.';
       return RiskAssessment(
         level: RiskLevel.low,
         trafficRiskLevel: trafficLevel,
@@ -435,23 +509,69 @@ class RiskEngine {
         trafficSummary: tempoSummary,
         roadSummary: roadSummary,
         dataQualityStatus: dataStatus,
-        whatHappened: limited
-            ? 'No configured hazard rule is currently triggered, but some inputs are limited.'
-            : 'No configured risk rule is currently triggered by the available inputs.',
+        whatHappened: what,
         whyExplanation: limited
             ? 'This is not an all-clear: unavailable or stale inputs limit the assessment.'
             : 'The available inputs do not meet any configured hazard rule.',
-        recommendation: limited
-            ? 'Drive with caution while assistance inputs are limited.'
-            : 'Continue driving safely.',
+        recommendation: action,
         primaryReason: limited ? 'Limited assessment data' : 'No configured risk rule triggered',
         contextModifiers: modifiers,
         dataQuality: quality,
         advisories: advisories,
+        explanation: AlertExplanationGenerator.forLowRisk(
+          limited: limited,
+          whatHappened: what,
+          recommendedAction: action,
+          isStale: !context.telemetryFresh,
+        ),
       );
     }
 
     final primary = candidates.first;
+    final AlertExplanation explanation;
+    if (primary.domain == 'traffic') {
+      final useTempo = primary.tempoEntity != null || primary.tempoStructured != null;
+      explanation = AlertExplanationGenerator.forTrafficCandidate(
+        level: primary.severity,
+        entity: primary.tempoEntity,
+        interaction: primary.tempoInteraction,
+        structured: primary.tempoStructured,
+        fallbackWhat: useTempo ? null : primary.what,
+        fallbackAction: useTempo ? null : primary.action,
+        poorVisibility: poorVisibility,
+        fallbackClosing: context.isClosingIn || context.isVisualApproachDeveloping,
+      );
+    } else if (primary.domain == 'road' && primary.roadAssessment != null) {
+      explanation = AlertExplanationGenerator.forRoadHazardCandidate(
+        level: primary.severity,
+        assessment: primary.roadAssessment!,
+        fallbackAction: primary.action,
+      );
+    } else if (primary.domain == 'motion') {
+      explanation = AlertExplanationGenerator.forMotionCandidate(
+        level: primary.severity,
+        motion: context.motion,
+        title: primary.title ?? primary.name,
+        whatHappened: primary.what,
+        recommendedAction: primary.action,
+        sensor: context.sensorAnalytics,
+      );
+    } else {
+      explanation = AlertExplanationGenerator.forEnvironmentCandidate(
+        level: primary.severity,
+        title: primary.title ?? primary.name,
+        hazardClass: primary.hazardClass ?? primary.name,
+        whatHappened: primary.what,
+        recommendedAction: primary.action,
+      );
+    }
+
+    final resolvedRecommendation =
+        (explanation.recommendedAction != null &&
+                explanation.recommendedAction!.trim().isNotEmpty)
+            ? explanation.recommendedAction!
+            : primary.action;
+
     return RiskAssessment(
       level: primary.severity,
       trafficRiskLevel: trafficLevel,
@@ -463,9 +583,9 @@ class RiskEngine {
       trafficSummary: tempoSummary,
       roadSummary: roadSummary,
       dataQualityStatus: dataStatus,
-      whatHappened: primary.what,
+      whatHappened: explanation.visualMessage,
       whyExplanation: primary.why,
-      recommendation: primary.action,
+      recommendation: resolvedRecommendation,
       primaryReason: primary.name,
       primaryDomain: primary.domain,
       evidenceReasons: candidates.expand((c) => c.evidence).toSet().toList(),
@@ -473,6 +593,7 @@ class RiskEngine {
       dataQuality: quality,
       advisories: advisories,
       activeEvents: candidates.map((c) => c.name).toList(),
+      explanation: explanation,
     );
   }
 

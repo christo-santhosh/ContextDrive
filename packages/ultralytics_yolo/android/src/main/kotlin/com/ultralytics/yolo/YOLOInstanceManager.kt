@@ -115,7 +115,9 @@ class YOLOInstanceManager {
      */
     suspend fun dispose(instanceId: String) {
         val yolo = instances.remove(instanceId) ?: return
-        withContext(Dispatchers.IO) { yolo.close() }
+        withContext(Dispatchers.IO) {
+            synchronized(yolo) { yolo.close() }
+        }
     }
 
     /**
@@ -124,7 +126,11 @@ class YOLOInstanceManager {
     fun disposeAll() {
         val all = instances.values.toList()
         instances.clear()
-        if (all.isNotEmpty()) Dispatchers.IO.dispatch(EmptyCoroutineContext) { all.forEach(YOLO::close) }
+        if (all.isNotEmpty()) {
+            Dispatchers.IO.dispatch(EmptyCoroutineContext) {
+                all.forEach { yolo -> synchronized(yolo) { yolo.close() } }
+            }
+        }
     }
 
     /**

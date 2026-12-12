@@ -24,6 +24,8 @@ import '../services/speed_limit_service.dart';
 import '../services/time_context_service.dart';
 import '../services/weather_service.dart';
 import 'object_tracker.dart';
+import 'overspeed_monitor.dart';
+import 'perception_coordinator.dart';
 import 'road_hazard_tracker.dart';
 
 /// Visual approach already requires multiple timestamped tracker measurements.
@@ -60,14 +62,22 @@ class RiskManager extends ChangeNotifier {
     HazardStore? hazardStore,
     CloudSyncService? cloudSyncService,
     AdaptiveInferenceScheduler? scheduler,
+    SpeedLimitService? speedLimitService,
+    PerceptionCoordinator? perceptionCoordinator,
+    OverspeedMonitor? overspeedMonitor,
   })  : _imuService = imuService ?? ImuService(),
         _hazardStore = hazardStore ?? HazardStore(),
-        _scheduler = scheduler ?? AdaptiveInferenceScheduler() {
+        _scheduler = scheduler ?? AdaptiveInferenceScheduler(),
+        _speedLimitService = speedLimitService ?? SpeedLimitService(),
+        _perceptionCoordinator = perceptionCoordinator ?? PerceptionCoordinator(),
+        _overspeedMonitor = overspeedMonitor ?? OverspeedMonitor() {
     _cloudSyncService = cloudSyncService ?? CloudSyncService(_hazardStore);
     _wasCarlaRunning = _carlaDemoService.isRunning;
     _carlaDemoService.addListener(_onCarlaServiceChanged);
     _imuService.addListener(_onImuUpdated);
   }
+
+  static const Duration roadFreshThreshold = Duration(seconds: 3);
 
   final GpsService _gpsService;
   final WeatherService _weatherService;
@@ -77,7 +87,9 @@ class RiskManager extends ChangeNotifier {
   final HazardStore _hazardStore;
   late final CloudSyncService _cloudSyncService;
   final AdaptiveInferenceScheduler _scheduler;
-  final SpeedLimitService _speedLimitService = SpeedLimitService();
+  final SpeedLimitService _speedLimitService;
+  final PerceptionCoordinator _perceptionCoordinator;
+  final OverspeedMonitor _overspeedMonitor;
   final RiskAlertService _riskAlertService = RiskAlertService();
   final RiskEngine _riskEngine = RiskEngine();
   final ObjectTracker _tracker = ObjectTracker();
@@ -89,6 +101,53 @@ class RiskManager extends ChangeNotifier {
   HazardStore get hazardStore => _hazardStore;
   CloudSyncService get cloudSyncService => _cloudSyncService;
   AdaptiveInferenceScheduler get inferenceScheduler => _scheduler;
+  PerceptionCoordinator get perceptionCoordinator => _perceptionCoordinator;
+  SpeedLimitService get speedLimitService => _speedLimitService;
+  OverspeedMonitor get overspeedMonitor => _overspeedMonitor;
+
+  OverlayMode _overlayMode = OverlayMode.driver;
+  OverlayMode get overlayMode => _overlayMode;
+  set overlayMode(OverlayMode mode) {
+    if (_overlayMode == mode) return;
+    _overlayMode = mode;
+    notifyListeners();
+  }
+
+  bool _roadModelAvailable = true;
+  bool get isRoadModelAvailable => _roadModelAvailable;
+  void setRoadModelAvailable(bool available) {
+    if (_roadModelAvailable == available) return;
+    _roadModelAvailable = available;
+    notifyListeners();
+  }
+
+  PerceptionAvailability trafficAvailabilityAt([DateTime? now]) {
+    final t = now ?? DateTime.now();
+    if (_lastVisualObservationAt == null) {
+      return PerceptionAvailability.initializing;
+    }
+    return t.difference(_lastVisualObservationAt!) <= ObjectTracker.maxTrackAge
+        ? PerceptionAvailability.fresh
+        : PerceptionAvailability.stale;
+  }
+
+  PerceptionAvailability roadAvailabilityAt([DateTime? now]) {
+    if (!_roadModelAvailable) {
+      return PerceptionAvailability.unavailable;
+    }
+    if (_lastRoadObservationAt == null) {
+      return PerceptionAvailability.initializing;
+    }
+    final t = now ?? DateTime.now();
+    return t.difference(_lastRoadObservationAt!) <= roadFreshThreshold
+        ? PerceptionAvailability.fresh
+        : PerceptionAvailability.stale;
+  }
+
+  PerceptionAvailability get trafficAvailability => trafficAvailabilityAt();
+  PerceptionAvailability get roadAvailability => roadAvailabilityAt();
+  bool get isTrafficFresh => trafficAvailability == PerceptionAvailability.fresh;
+  bool get isRoadFresh => roadAvailability == PerceptionAvailability.fresh;
 
   EvaluationMode _evaluationMode = EvaluationMode.contextDrive2;
   EvaluationMode get evaluationMode => _evaluationMode;
@@ -243,6 +302,7 @@ class RiskManager extends ChangeNotifier {
   RiskLevel? _pendingLevel;
   String? _pendingDomain;
   String? _pendingReason;
+  String? _pendingHazardClass;
   DateTime? _pendingSince;
   DateTime? _cooldownUntil;
   DateTime? _activeDwellUntil;
@@ -275,10 +335,18 @@ class RiskManager extends ChangeNotifier {
   void _onCarlaServiceChanged() {
     if (_wasCarlaRunning == _carlaDemoService.isRunning) return;
     _wasCarlaRunning = _carlaDemoService.isRunning;
+    _scheduler.applyProfile(
+      _carlaDemoService.isRunning
+          ? InferenceScheduleProfile.carlaDemo
+          : InferenceScheduleProfile.physical,
+    );
+    _perceptionCoordinator.resetForSourceChange();
+    _overspeedMonitor.reset();
     _sessionToken++;
     _pendingLevel = null;
     _pendingDomain = null;
     _pendingReason = null;
+    _pendingHazardClass = null;
     _pendingSince = null;
     _cooldownUntil = null;
     _activeDwellUntil = null;
@@ -424,6 +492,7 @@ class RiskManager extends ChangeNotifier {
   void updateDetections(
     List<DetectedObject> detections, {
     DateTime? observationTime,
+    FrameMetadata? frameMeta,
     int? sourceFrame,
     int? sequenceNumber,
     double? simulationTime,
@@ -431,7 +500,12 @@ class RiskManager extends ChangeNotifier {
     int? trafficInferenceMs,
     String? delegate,
   }) {
-    final now = observationTime ?? DateTime.now();
+    final evalNow = DateTime.now();
+    if (frameMeta != null &&
+        !_perceptionCoordinator.shouldAcceptTrafficResult(frameMeta, now: evalNow)) {
+      return;
+    }
+    final now = frameMeta?.capturedAt ?? observationTime ?? evalNow;
 
     // Partition traffic actors vs any road-hazard labels included in a unified model
     final trafficDetections = <DetectedObject>[];
@@ -483,10 +557,16 @@ class RiskManager extends ChangeNotifier {
   void updateRoadHazardDetections(
     List<RoadHazardDetection> detections, {
     DateTime? observationTime,
+    FrameMetadata? frameMeta,
     int? inferenceDurationMs,
     String? delegate,
   }) {
-    final now = observationTime ?? DateTime.now();
+    final evalNow = DateTime.now();
+    if (frameMeta != null &&
+        !_perceptionCoordinator.shouldAcceptRoadResult(frameMeta, now: evalNow)) {
+      return;
+    }
+    final now = frameMeta?.capturedAt ?? observationTime ?? evalNow;
     _latestRawRoadDetections = detections;
     _currentRoadTracks =
         _roadHazardTracker.updateDetections(detections, observationTime: now);
@@ -583,6 +663,8 @@ class RiskManager extends ChangeNotifier {
   }
 
   void resetTracking() {
+    _perceptionCoordinator.resetForSourceChange();
+    _overspeedMonitor.reset();
     _tracker.reset();
     _tempoMemory.reset();
     _roadHazardTracker.reset();
@@ -598,6 +680,7 @@ class RiskManager extends ChangeNotifier {
     _pendingLevel = null;
     _pendingDomain = null;
     _pendingReason = null;
+    _pendingHazardClass = null;
     _pendingSince = null;
     _activeDwellUntil = null;
     _activePeakTrafficScore = 0.0;
@@ -652,6 +735,7 @@ class RiskManager extends ChangeNotifier {
     final assessment = _riskEngine.assessRisk(context);
     engineTimer.stop();
     _lastRiskEvaluationDurationMs = engineTimer.elapsedMicroseconds ~/ 1000;
+    _scheduler.recordRiskEvaluation(durationMs: _lastRiskEvaluationDurationMs);
 
     _safetyScoreSum += assessment.roadSafetyScore;
     _safetyScoreSamples++;
@@ -759,8 +843,8 @@ class RiskManager extends ChangeNotifier {
       egoSpeedKmh: speed,
       adverseWeather: adverse,
     );
-    final roadFresh = _lastRoadObservationAt == null ||
-        now.difference(_lastRoadObservationAt!) <= const Duration(seconds: 3);
+    final roadAvail = roadAvailabilityAt(now);
+    final roadFresh = roadAvail == PerceptionAvailability.fresh;
     _latestRoadAssessment = _roadGuardEngine.evaluate(
       trackedHazards: _currentRoadTracks,
       rawDetections: _latestRawRoadDetections,
@@ -769,13 +853,29 @@ class RiskManager extends ChangeNotifier {
       currentSpeedKmh: speed,
       gpsAccuracyMeters: _gpsService.lastAccuracyMeters,
       gpsFresh: !staleSpeed && speed != null,
-      cameraFresh: tracks.fresh || roadFresh,
+      cameraFresh: roadFresh,
       adverseWeather: adverse,
     );
 
-    // Properly wire recovered OSM speed limit into physical ContextVector
-    final effectiveSpeedLimit =
-        overrideSpeedLimit ?? _speedLimitService.currentSpeedLimit ?? _configuredSpeedLimit;
+    final bool hasManualOverride = overrideSpeedLimit != null;
+    final osmEstimate = _speedLimitService.currentEstimate;
+    final int? effectiveSpeedLimit = hasManualOverride
+        ? overrideSpeedLimit
+        : (osmEstimate?.limitKmh ?? _configuredSpeedLimit);
+    final bool isOsmLimit = !hasManualOverride && osmEstimate != null;
+    final double speedLimitConf = hasManualOverride
+        ? 1.0
+        : (osmEstimate?.confidence ?? 0.90);
+    final String speedLimitSrc = hasManualOverride
+        ? 'manual_override'
+        : (osmEstimate?.source ?? 'configured_default');
+    final overspeedBand = _overspeedMonitor.update(
+      speedKmh: speed,
+      speedLimitKmh: effectiveSpeedLimit,
+      now: now,
+      confidence: speedLimitConf,
+      isOsmAdvisorySource: isOsmLimit,
+    );
 
     return ContextVector(
       currentSpeed: speed,
@@ -792,6 +892,12 @@ class RiskManager extends ChangeNotifier {
       closestVehicleArea: tracks.area,
       visualGrowthPerSecond: tracks.growth,
       visualDataFresh: tracks.fresh,
+      roadDataFresh: roadFresh,
+      trafficAvailability: trafficAvailabilityAt(now),
+      roadAvailability: roadAvail,
+      speedLimitConfidence: speedLimitConf,
+      speedLimitSource: speedLimitSrc,
+      persistentOverspeedBand: overspeedBand,
       motion: motion,
       longitudinalAcceleration: sensorSnap.longitudinalAccelerationMps2,
       telemetryFresh: true,
@@ -908,6 +1014,8 @@ class RiskManager extends ChangeNotifier {
       egoSpeedKmh: effectiveSpeed,
       adverseWeather: adverse,
     );
+    final roadAvail = roadAvailabilityAt(now);
+    final roadFresh = roadAvail == PerceptionAvailability.fresh;
     _latestRoadAssessment = _roadGuardEngine.evaluate(
       trackedHazards: _currentRoadTracks,
       rawDetections: _latestRawRoadDetections,
@@ -916,14 +1024,26 @@ class RiskManager extends ChangeNotifier {
       currentSpeedKmh: effectiveSpeed,
       gpsAccuracyMeters: telemetry.gpsAccuracyM ?? 5.0,
       gpsFresh: !telemetry.isStale,
-      cameraFresh: tracks.fresh,
+      cameraFresh: roadFresh,
       adverseWeather: adverse,
+    );
+
+    final int effectiveSpeedLimit =
+        overrideSpeedLimit ?? telemetry.speedLimit ?? _configuredSpeedLimit;
+    final String speedLimitSrc = overrideSpeedLimit != null
+        ? 'manual_override'
+        : (telemetry.speedLimit != null ? 'carla_scenario' : 'configured_default');
+    final overspeedBand = _overspeedMonitor.update(
+      speedKmh: effectiveSpeed,
+      speedLimitKmh: effectiveSpeedLimit,
+      now: now,
+      confidence: 1.0,
+      isOsmAdvisorySource: false,
     );
 
     return ContextVector(
       currentSpeed: effectiveSpeed,
-      currentSpeedLimit:
-          overrideSpeedLimit ?? telemetry.speedLimit ?? _configuredSpeedLimit,
+      currentSpeedLimit: effectiveSpeedLimit,
       weatherCategory: weather,
       daylightCondition: day,
       visibilityMeters: _carlaVisibilityMetres(telemetry.visibilityCategory),
@@ -941,6 +1061,12 @@ class RiskManager extends ChangeNotifier {
       closestVehicleArea: tracks.area,
       visualGrowthPerSecond: tracks.growth,
       visualDataFresh: tracks.fresh,
+      roadDataFresh: roadFresh,
+      trafficAvailability: trafficAvailabilityAt(now),
+      roadAvailability: roadAvail,
+      speedLimitConfidence: 1.0,
+      speedLimitSource: speedLimitSrc,
+      persistentOverspeedBand: overspeedBand,
       motion: motion,
       longitudinalAcceleration: telemetry.longitudinalAcceleration,
       telemetryFresh: !telemetry.isStale,
@@ -1016,6 +1142,7 @@ class RiskManager extends ChangeNotifier {
       _pendingLevel = null;
       _pendingDomain = null;
       _pendingReason = null;
+      _pendingHazardClass = null;
       _pendingSince = null;
 
       if (_currentAssessment.hasHazard) {
@@ -1028,12 +1155,10 @@ class RiskManager extends ChangeNotifier {
 
         final dwellElapsed =
             _activeDwellUntil == null || !now.isBefore(_activeDwellUntil!);
-        final cooldownElapsed =
-            _cooldownUntil == null || now.isAfter(_cooldownUntil!);
         final graceElapsed = _clearGraceFrames >= 2 &&
             now.difference(_clearGraceSince!) >= const Duration(milliseconds: 900);
 
-        if (dwellElapsed && cooldownElapsed && graceElapsed) {
+        if (dwellElapsed && graceElapsed) {
           _currentAssessment = next;
           _activeDwellUntil = null;
           _activePeakTrafficScore = 0.0;
@@ -1058,55 +1183,114 @@ class RiskManager extends ChangeNotifier {
         (next.trafficRiskScore >= _activePeakTrafficScore + 0.18 ||
             (next.trafficRiskScore >= 0.85 && _activePeakTrafficScore < 0.72));
 
+    final hazardIdentityChanged =
+        _isDifferentActiveHazard(_currentAssessment, next);
+
     if (_currentAssessment.hasHazard &&
         _activeDwellUntil != null &&
         now.isBefore(_activeDwellUntil!) &&
         !escalated &&
         !imminentCollisionJump) {
+      if (!hazardIdentityChanged) {
+        _silentlyRefreshActiveAssessment(next);
+      }
       notifyListeners();
       return;
     }
 
+    final nextHazardClass = next.explanation?.hazardClass ?? '';
     final domainMismatch = _pendingDomain != null &&
         next.primaryDomain.isNotEmpty &&
         _pendingDomain != next.primaryDomain;
-    if (_pendingLevel != next.level || domainMismatch) {
+    final activeHazardSwitchNeedsConfirm = _currentAssessment.hasHazard &&
+        hazardIdentityChanged &&
+        ((_pendingHazardClass != null &&
+                nextHazardClass.isNotEmpty &&
+                _pendingHazardClass != nextHazardClass) ||
+            (_pendingReason != null && _pendingReason != next.primaryReason));
+    if (_pendingLevel != next.level ||
+        domainMismatch ||
+        activeHazardSwitchNeedsConfirm) {
       _pendingLevel = next.level;
       _pendingDomain = next.primaryDomain;
       _pendingReason = next.primaryReason;
+      _pendingHazardClass = nextHazardClass.isNotEmpty ? nextHazardClass : null;
       _pendingSince = now;
       notifyListeners();
       return;
     }
     _pendingDomain ??= next.primaryDomain;
     _pendingReason = next.primaryReason;
+    if (nextHazardClass.isNotEmpty) {
+      _pendingHazardClass ??= nextHazardClass;
+    }
 
     if (_pendingSince != null &&
         now.difference(_pendingSince!) >= RiskConfirmationPolicy.delayFor(next)) {
       final materialChange = !_currentAssessment.hasHazard ||
-          _currentAssessment.level != next.level ||
-          (_currentAssessment.primaryDomain.isNotEmpty &&
-              next.primaryDomain.isNotEmpty &&
-              _currentAssessment.primaryDomain != next.primaryDomain) ||
-          imminentCollisionJump;
+          imminentCollisionJump ||
+          hazardIdentityChanged;
 
       if (materialChange) {
         _currentAssessment = next.copyWith(
           raisedAt: now,
           previousLevel: _currentAssessment.level,
         );
-        _cooldownUntil = now.add(const Duration(seconds: 3));
         _activeDwellUntil = now.add(const Duration(milliseconds: 2500));
         _activePeakTrafficScore = next.trafficRiskScore;
+        _pendingHazardClass = nextHazardClass.isNotEmpty ? nextHazardClass : null;
         _recordAlert(_currentAssessment);
         _riskAlertService.announce(
           _currentAssessment,
           enabled: _voiceAlertsEnabled,
           nowOverride: now,
         );
+      } else {
+        _silentlyRefreshActiveAssessment(next);
       }
     }
     notifyListeners();
+  }
+
+  bool _isDifferentActiveHazard(RiskAssessment current, RiskAssessment next) {
+    if (!current.hasHazard || !next.hasHazard) return true;
+    if (current.level != next.level) return true;
+    if (current.primaryDomain.isNotEmpty &&
+        next.primaryDomain.isNotEmpty &&
+        current.primaryDomain != next.primaryDomain) {
+      return true;
+    }
+    final curCls = current.explanation?.hazardClass ?? '';
+    final nextCls = next.explanation?.hazardClass ?? '';
+    if (curCls.isNotEmpty && nextCls.isNotEmpty && curCls != nextCls) {
+      return true;
+    }
+    final curTitle = current.explanation?.title ?? '';
+    final nextTitle = next.explanation?.title ?? '';
+    if (curTitle.isNotEmpty && nextTitle.isNotEmpty && curTitle != nextTitle) {
+      return true;
+    }
+    return current.primaryReason != next.primaryReason;
+  }
+
+  void _silentlyRefreshActiveAssessment(RiskAssessment next) {
+    final curExp = _currentAssessment.explanation;
+    final nextExp = next.explanation;
+    final explanationChanged =
+        _currentAssessment.whatHappened != next.whatHappened ||
+        _currentAssessment.recommendation != next.recommendation ||
+        curExp?.direction != nextExp?.direction ||
+        curExp?.approachDescription != nextExp?.approachDescription ||
+        curExp?.trackedDuration != nextExp?.trackedDuration;
+
+    if (explanationChanged) {
+      _currentAssessment = next.copyWith(
+        raisedAt: _currentAssessment.raisedAt,
+        previousLevel: _currentAssessment.previousLevel,
+      );
+    }
+    _activePeakTrafficScore =
+        math.max(_activePeakTrafficScore, next.trafficRiskScore);
   }
 
   void _applyBaselineAssessment(RiskAssessment next, DateTime now) {
@@ -1181,6 +1365,16 @@ class RiskManager extends ChangeNotifier {
       primaryReason: 'CARLA telemetry unavailable',
       isStale: true,
       dataQuality: ['CARLA telemetry unavailable'],
+      explanation: AlertExplanation(
+        level: RiskLevel.low,
+        domain: 'system',
+        hazardClass: 'Stale Data',
+        title: 'Simulation Paused',
+        visualMessage: 'CARLA telemetry is paused or disconnected.',
+        audioMessage: '',
+        recommendedAction: 'Verify the CARLA simulation and telemetry connection before relying on assistance.',
+        isPassive: true,
+      ),
     );
     _pendingLevel = null;
     _pendingDomain = null;

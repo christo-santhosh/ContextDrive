@@ -1,0 +1,5 @@
+# ContextDrive CARLA 0.9.16 Simulation Environment
+# Verified Python version for installed carla==0.9.16 wheel: Python 3.12.x (Windows amd64)
+-r requirements-replay.txt
+carla==0.9.16
+pygame>=2.6.0

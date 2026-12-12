@@ -3,11 +3,15 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 
 import '../../models/detected_object.dart';
+import '../../models/frame_metadata.dart';
 import '../../models/road_hazard.dart';
 import '../../models/tracked_object.dart';
 
-/// Unified overlay painter rendering both traffic/VRU bounding boxes (with track IDs
-/// and closing state) and RoadGuard 5-class road-surface hazard boxes.
+/// Renders bounding boxes over phone or CARLA camera feeds in two explicit modes:
+/// - [OverlayMode.driver]: Clean severity-colored boxes with zero IDs, confidence
+///   percentages, or internal tracking tags.
+/// - [OverlayMode.diagnostics]: Full technical tags, track IDs, ROI guide line,
+///   and inference/frame metadata for developer verification.
 class RoadHazardOverlayPainter extends CustomPainter {
   final List<DetectedObject> trafficDetections;
   final List<TrackedObject> trackedObjects;
@@ -16,6 +20,9 @@ class RoadHazardOverlayPainter extends CustomPainter {
   final Size sourceSize;
   final double roadRoiBottomFraction;
   final bool showRoiGuide;
+  final OverlayMode overlayMode;
+  final String? diagnosticsBanner;
+  final int revision;
 
   const RoadHazardOverlayPainter({
     required this.trafficDetections,
@@ -25,12 +32,20 @@ class RoadHazardOverlayPainter extends CustomPainter {
     required this.sourceSize,
     this.roadRoiBottomFraction = 0.70,
     this.showRoiGuide = true,
+    this.overlayMode = OverlayMode.driver,
+    this.diagnosticsBanner,
+    this.revision = 0,
   });
+
+  static final Paint _roiPaint = Paint()
+    ..color = Colors.amberAccent.withValues(alpha: 0.25)
+    ..strokeWidth = 1.0;
 
   @override
   void paint(Canvas canvas, Size size) {
     if (size.isEmpty) return;
 
+    final isDiagnostics = overlayMode == OverlayMode.diagnostics;
     final effectiveSource = sourceSize.isEmpty ? size : sourceSize;
     final scale = math.max(
       size.width / effectiveSource.width,
@@ -48,15 +63,12 @@ class RoadHazardOverlayPainter extends CustomPainter {
           offsetY + norm.bottom * renderedHeight,
         );
 
-    // Subtle ROI indicator showing forward road hazard focus region
-    if (showRoiGuide && roadRoiBottomFraction < 0.99) {
+    // Subtle ROI guide rendered in Diagnostics mode only
+    if (isDiagnostics && showRoiGuide && roadRoiBottomFraction < 0.99) {
       final roiTopNorm = (1.0 - roadRoiBottomFraction).clamp(0.0, 0.8);
       final roiY = offsetY + roiTopNorm * renderedHeight;
       if (roiY > 0 && roiY < size.height) {
-        final roiPaint = Paint()
-          ..color = Colors.amberAccent.withValues(alpha: 0.25)
-          ..strokeWidth = 1.0;
-        canvas.drawLine(Offset(0, roiY), Offset(size.width, roiY), roiPaint);
+        canvas.drawLine(Offset(0, roiY), Offset(size.width, roiY), _roiPaint);
       }
     }
 
@@ -83,17 +95,19 @@ class RoadHazardOverlayPainter extends CustomPainter {
           boxPaint,
         );
 
-        final suffix = isClosing
-            ? ' CLOSING'
-            : track.isDevelopingApproach
-                ? ' APPR'
-                : '';
-        _drawTag(
-          canvas,
-          rect.topLeft,
-          '${track.label} #${track.trackId}$suffix',
-          color,
-        );
+        if (isDiagnostics) {
+          final suffix = isClosing
+              ? ' CLOSING'
+              : track.isDevelopingApproach
+                  ? ' APPR'
+                  : '';
+          _drawTag(
+            canvas,
+            rect.topLeft,
+            '${track.label} #${track.trackId} ${(track.confidence * 100).round()}%$suffix',
+            color,
+          );
+        }
       }
     } else {
       for (final det in trafficDetections) {
@@ -108,16 +122,18 @@ class RoadHazardOverlayPainter extends CustomPainter {
           RRect.fromRectAndRadius(rect, const Radius.circular(6)),
           boxPaint,
         );
-        _drawTag(
-          canvas,
-          rect.topLeft,
-          '${det.label} ${(det.confidence * 100).round()}%',
-          color,
-        );
+        if (isDiagnostics) {
+          _drawTag(
+            canvas,
+            rect.topLeft,
+            '${det.label} ${(det.confidence * 100).round()}%',
+            color,
+          );
+        }
       }
     }
 
-    // 2. Road-surface hazard boxes (preferring confirmed tracks if available)
+    // 2. Road-surface hazard boxes
     if (trackedRoadHazards.isNotEmpty) {
       for (final h in trackedRoadHazards) {
         final rect = mapBox(h.smoothedBox);
@@ -130,13 +146,15 @@ class RoadHazardOverlayPainter extends CustomPainter {
           RRect.fromRectAndRadius(rect, const Radius.circular(5)),
           boxPaint,
         );
-        final impactTag = h.corroboratedByImpact ? ' [BUMP]' : '';
-        _drawTag(
-          canvas,
-          rect.topLeft,
-          '${h.hazardClass.displayName} ${(h.meanConfidence * 100).round()}%$impactTag',
-          color,
-        );
+        if (isDiagnostics) {
+          final impactTag = h.corroboratedByImpact ? ' [BUMP]' : '';
+          _drawTag(
+            canvas,
+            rect.topLeft,
+            '${h.hazardClass.displayName} ${(h.meanConfidence * 100).round()}%$impactTag',
+            color,
+          );
+        }
       }
     } else {
       for (final h in roadDetections) {
@@ -150,13 +168,24 @@ class RoadHazardOverlayPainter extends CustomPainter {
           RRect.fromRectAndRadius(rect, const Radius.circular(5)),
           boxPaint,
         );
-        _drawTag(
-          canvas,
-          rect.topLeft,
-          '${h.hazardClass.displayName} ${(h.confidence * 100).round()}%',
-          color,
-        );
+        if (isDiagnostics) {
+          _drawTag(
+            canvas,
+            rect.topLeft,
+            '${h.hazardClass.displayName} ${(h.confidence * 100).round()}%',
+            color,
+          );
+        }
       }
+    }
+
+    if (isDiagnostics && diagnosticsBanner != null && diagnosticsBanner!.isNotEmpty) {
+      _drawTag(
+        canvas,
+        const Offset(10, 26),
+        diagnosticsBanner!,
+        Colors.cyanAccent,
+      );
     }
   }
 
@@ -179,7 +208,7 @@ class RoadHazardOverlayPainter extends CustomPainter {
         ),
       ),
       textDirection: TextDirection.ltr,
-    )..layout(maxWidth: 220);
+    )..layout(maxWidth: 260);
 
     final top = math.max(2.0, anchor.dy - textPainter.height - 4);
     final bgRect = Rect.fromLTWH(
@@ -196,5 +225,24 @@ class RoadHazardOverlayPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant RoadHazardOverlayPainter oldDelegate) => true;
+  bool shouldRepaint(covariant RoadHazardOverlayPainter oldDelegate) {
+    if (overlayMode != oldDelegate.overlayMode ||
+        diagnosticsBanner != oldDelegate.diagnosticsBanner ||
+        sourceSize != oldDelegate.sourceSize ||
+        roadRoiBottomFraction != oldDelegate.roadRoiBottomFraction ||
+        showRoiGuide != oldDelegate.showRoiGuide) {
+      return true;
+    }
+    if (revision > 0 && oldDelegate.revision > 0) {
+      return revision != oldDelegate.revision;
+    }
+    return trafficDetections.length != oldDelegate.trafficDetections.length ||
+        trackedObjects.length != oldDelegate.trackedObjects.length ||
+        roadDetections.length != oldDelegate.roadDetections.length ||
+        trackedRoadHazards.length != oldDelegate.trackedRoadHazards.length ||
+        !identical(trafficDetections, oldDelegate.trafficDetections) ||
+        !identical(trackedObjects, oldDelegate.trackedObjects) ||
+        !identical(roadDetections, oldDelegate.roadDetections) ||
+        !identical(trackedRoadHazards, oldDelegate.trackedRoadHazards);
+  }
 }

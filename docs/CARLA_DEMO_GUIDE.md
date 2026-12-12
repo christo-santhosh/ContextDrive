@@ -72,3 +72,19 @@ In the app:
 3. Switch between **Baseline A**, **Baseline B**, and **ContextDrive 2.0** in **Diagnostics** or **Settings** to compare scores live.
 4. Open **Road Map** tab -> inspect hazard markers, observed coverage breadcrumbs, heatmap circles, and tap **Compare Routes** to contrast OSRM or CARLA topology alternatives.
 5. Open **History** tab -> tap **Export CSV** / **Export JSON** to export persisted SQLite hazard & session logs.
+
+## 5. Python 3.12 Environment Setup & Streamer Verification
+
+CARLA `0.9.16` in this setup runs on **Python 3.12** (`carla/requirements.txt`). For video replay without CARLA installed, install `carla/requirements-replay.txt`.
+
+```powershell
+cd c:\Users\chris\Documents\projects\ContextDrive\carla
+
+# Verify Python 3.12, CARLA 0.9.16, OpenCV, Pygame, and local modules
+py -3.12 validate_env.py
+
+# Run CARLA telemetry, stream transport, and 1-slot mailbox streamer tests
+py -3.12 -m unittest discover -s . -p "test_*.py" -v
+```
+
+`manual_driving_rig.py` defaults to `--video-profile carla-perf` (`480x360 @ 12 FPS`, JPEG quality `60`). Pass `--video-profile high-quality` (or explicit `--video-res`, `--video-fps`, `--video-quality`) when higher resolution is desired.

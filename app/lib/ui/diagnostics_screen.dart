@@ -8,10 +8,12 @@ import '../services/carla_demo_service.dart';
 import '../services/gps_service.dart';
 
 /// Real-time Runtime & Benchmarking Diagnostics screen exposing measured FPS,
-/// dual-model latencies, active inference delegates, TempoRisk memory budget,
-/// IMU sampling rates, evaluation mode toggle, and source health.
+/// rolling p50/p95 inference latencies, scheduling skip state, independent
+/// traffic/road freshness states, speed-limit source confidence, and stream health.
 class DiagnosticsScreen extends StatelessWidget {
   const DiagnosticsScreen({super.key});
+
+  String _fmtMs(int? value) => value == null ? 'N/A' : '$value ms';
 
   @override
   Widget build(BuildContext context) {
@@ -20,11 +22,20 @@ class DiagnosticsScreen extends StatelessWidget {
         final sched = rm.inferenceScheduler;
         final tempo = rm.latestTempoRisk;
         final sensor = rm.latestSensorSnapshot;
+        final coord = rm.perceptionCoordinator;
+        final speedEst = rm.speedLimitService.currentEstimate;
 
-        return ListView(
+        final frameAgeMs = rm.lastVisualFrameAge?.inMilliseconds;
+        final incomingFps = camStream.currentFps;
+        final trafficFps = sched.trafficFps;
+        final roadFps = sched.roadFps;
+
+        return SingleChildScrollView(
           padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
-          children: [
-            // Evaluation Mode Selector (Research Baselines vs ContextDrive 2.0)
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+            // Overlay & Research Mode Controls
             _card(
               title: 'Research Evaluation Mode',
               icon: Icons.science_outlined,
@@ -53,49 +64,75 @@ class DiagnosticsScreen extends StatelessWidget {
                   },
                 ),
                 const SizedBox(height: 8),
-                Text(
-                  switch (rm.evaluationMode) {
-                    EvaluationMode.contextDriveBaseline =>
-                      'Baseline A: Original ContextDrive v5.1 risk engine (traffic + context rules).',
-                    EvaluationMode.paperBaselines =>
-                      'Baseline B: Exact TempoRisk (Eq. 1–7, no corridor/VRU) + RoadGuard (50:20:30 / 70:30) paper equations.',
-                    EvaluationMode.contextDrive2 =>
-                      'ContextDrive 2.0: Unified corridor/ego-speed/VRU TempoRisk + quality-aware RoadGuard + cross-domain escalation.',
-                  },
-                  style: const TextStyle(color: Colors.white70, fontSize: 12),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    const Text(
+                      'Camera Overlay:',
+                      style: TextStyle(color: Colors.white60, fontSize: 12),
+                    ),
+                    ChoiceChip(
+                      label: const Text('Driver', style: TextStyle(fontSize: 11.5)),
+                      selected: rm.overlayMode == OverlayMode.driver,
+                      onSelected: (_) => rm.overlayMode = OverlayMode.driver,
+                    ),
+                    ChoiceChip(
+                      label: const Text('Diagnostics', style: TextStyle(fontSize: 11.5)),
+                      selected: rm.overlayMode == OverlayMode.diagnostics,
+                      onSelected: (_) => rm.overlayMode = OverlayMode.diagnostics,
+                    ),
+                  ],
                 ),
               ],
             ),
 
             const SizedBox(height: 12),
 
-            // Perception Runtime & Inference Metrics
+            // Perception Runtime & Rolling P50/P95 Metrics
             _card(
               title: 'Dual-Model Inference Scheduler',
               icon: Icons.speed,
               accent: Colors.cyanAccent,
               children: [
-                _kv('Session Source', rm.currentSessionSource.toUpperCase()),
+                _kv('Session / Schedule Profile',
+                    '${rm.currentSessionSource.toUpperCase()} (${sched.profile.name})'),
+                _kv('Incoming Stream FPS',
+                    camStream.framesReceived == 0 ? 'N/A' : '${incomingFps.toStringAsFixed(1)} FPS'),
                 _kv('Traffic Model (YOLO26n)',
-                    '${sched.trafficFps.toStringAsFixed(1)} FPS • ${sched.lastTrafficLatencyMs} ms (${sched.trafficDelegate})'),
+                    '${trafficFps > 0 ? trafficFps.toStringAsFixed(1) : "0.0"} FPS • '
+                    'p50 ${_fmtMs(sched.trafficP50Ms)} / p95 ${_fmtMs(sched.trafficP95Ms)} (${sched.trafficDelegate})'),
                 _kv('Road Model (RoadGuard INT8)',
-                    '${sched.roadFps.toStringAsFixed(1)} FPS • ${sched.lastRoadLatencyMs} ms (${sched.roadDelegate})'),
-                _kv('Adaptive Road Frame Stride', 'Every ${sched.currentRoadStride} frames'),
+                    '${roadFps > 0 ? roadFps.toStringAsFixed(1) : "0.0"} FPS • '
+                    'p50 ${_fmtMs(sched.roadP50Ms)} / p95 ${_fmtMs(sched.roadP95Ms)} (${sched.roadDelegate})'),
+                _kv('Risk Engine Latency',
+                    'p50 ${_fmtMs(sched.riskEvalP50Ms)} / p95 ${_fmtMs(sched.riskEvalP95Ms)}'),
+                _kv('Frame Age (Capture → Eval)', _fmtMs(frameAgeMs)),
+                _kv('Road Stride / Skip State',
+                    'Every ${sched.currentRoadStride} frames • Skipped=${sched.skippedRoadCount} (${sched.lastSkipReason})'),
+                _kv('Async Ordering Rejects',
+                    'OutOfOrder=${coord.outOfOrderRejectedCount}, Stale=${coord.staleRejectedCount}, OldSrc=${coord.oldSourceRejectedCount}'),
               ],
             ),
 
             const SizedBox(height: 12),
 
-            // TempoRisk Memory Footprint
+            // Perception Freshness, TempoRisk Memory & Speed Limit Source
             _card(
               title: 'TempoRisk Memory & Tracking State',
-              icon: Icons.memory,
+              icon: Icons.verified_outlined,
               accent: Colors.greenAccent,
               children: [
-                _kv('Active Traffic/VRU Tracks', '${tempo.sceneState.objectCount}'),
-                _kv('In-Corridor Tracks', '${tempo.sceneState.corridorObjectCount}'),
+                _kv('Traffic Perception', rm.trafficAvailability.name.toUpperCase()),
+                _kv('Road Perception', rm.roadAvailability.name.toUpperCase()),
+                _kv('Speed Limit & Source',
+                    '${rm.contextVector.currentSpeedLimit?.toString() ?? "N/A"} km/h '
+                    '(${rm.contextVector.speedLimitSource ?? speedEst?.source ?? "N/A"}, '
+                    'conf=${((rm.contextVector.speedLimitConfidence ?? 0.0) * 100).round()}%)'),
+                _kv('Active Traffic/VRU Tracks', '${tempo.sceneState.objectCount} (Corridor=${tempo.sceneState.corridorObjectCount})'),
                 _kv('Active Road Hazard Tracks', '${rm.currentRoadTracks.length}'),
-                _kv('Temporal Memory Footprint',
+                _kv('Temporal Memory',
                     '${(tempo.sceneState.estimatedMemoryBytes / 1024).toStringAsFixed(2)} KB (${tempo.sceneState.estimatedMemoryBytes} B)'),
                 _kv('Hysteresis Hypothesis',
                     'Active=${tempo.sceneState.warningActive} (hyp=${tempo.sceneState.warningHypothesis}, age=${tempo.sceneState.warningAge})'),
@@ -114,16 +151,18 @@ class DiagnosticsScreen extends StatelessWidget {
                 _kv('Gyroscope Rate', '${sensor.gyroSampleRateHz.toStringAsFixed(1)} Hz (fresh=${sensor.isGyroFresh})'),
                 _kv('IMU Calibration',
                     '${sensor.calibrationState.name} (${(sensor.calibrationConfidence * 100).round()}%)'),
-                _kv('Rejected IMU Outliers', '${sensor.rejectedOutliers}'),
                 _kv('GPS Accuracy / Δv_t',
                     '${gps.lastAccuracyMeters?.toStringAsFixed(1) ?? "N/A"} m • '
                     'Δv=${gps.lastSpeedVariationKmh.toStringAsFixed(1)} km/h'),
-                _kv('CARLA Telemetry (:8080)', '${carla.statusMessage} (${carla.isRunning ? "Listening" : "Stopped"})'),
-                _kv('CARLA Video Stream (:8088)',
-                    '${(camStream.status == CarlaStreamStatus.connected && !(camStream.latestFrame?.isStale ?? true)) ? "Fresh frame #${camStream.latestFrame?.sequenceNumber}" : "No active frame"} (${camStream.statusMessage})'),
+                _kv('CARLA Telemetry (:8080)',
+                    '${carla.statusMessage} (${carla.isRunning ? "Listening" : "Stopped"})'),
+                _kv('CARLA Video (:8088)',
+                    'Rx=${camStream.framesReceived}, Drop=${camStream.framesDropped}, '
+                    'Malformed=${camStream.framesMalformed}, Superseded=${camStream.framesSuperseded}'),
               ],
             ),
           ],
+          ),
         );
       },
     );

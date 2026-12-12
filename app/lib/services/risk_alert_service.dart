@@ -18,7 +18,14 @@ class RiskAlertService {
     DateTime? nowOverride,
   }) async {
     if (!enabled ||
-        (!assessment.hasHazard || assessment.isStale)) {
+        !assessment.hasHazard ||
+        assessment.isStale ||
+        (assessment.explanation?.isPassive ?? false)) {
+      return;
+    }
+    if (assessment.explanation != null &&
+        assessment.explanation!.audioMessage.trim().isEmpty &&
+        assessment.primaryDomain == 'road') {
       return;
     }
 
@@ -91,6 +98,10 @@ class RiskAlertService {
   }
 
   String _voiceMessage(RiskAssessment assessment) {
+    final structuredAudio = assessment.explanation?.audioMessage.trim() ?? '';
+    if (structuredAudio.isNotEmpty) {
+      return structuredAudio;
+    }
     final advice = assessment.recommendation.trim();
     return advice.isNotEmpty ? advice : assessment.howExplanation.trim();
   }

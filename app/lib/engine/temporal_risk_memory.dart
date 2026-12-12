@@ -697,8 +697,8 @@ class TemporalRiskMemory {
     return TempoWarningLevel.safe;
   }
 
-  /// Section 3.4 deterministic template:
-  /// `[LEVEL] risk: [DIRECTION] [CLASS] closing [RATE] at [RATE_PX] px/s, tracked for [DURATION] s (conf: [CONF]).`
+  /// Driver-facing summary removes misleading px/s units and raw detector
+  /// confidence while keeping normalized rates in diagnostic fields.
   static StructuredTrafficExplanation buildStructuredExplanation({
     required TemporalEntityState entity,
     required TemporalInteractionState interaction,
@@ -708,31 +708,33 @@ class TemporalRiskMemory {
     final levelLabel = switch (level) {
       TempoWarningLevel.critical => 'CRITICAL',
       TempoWarningLevel.high => 'HIGH',
-      TempoWarningLevel.caution => 'MED',
+      TempoWarningLevel.caution => 'MODERATE',
       TempoWarningLevel.safe => 'LOW',
     };
 
     final bearing = interaction.latestBearing;
     final meanVel = entity.meanVelocity;
     final String direction;
-    if (bearing.abs() > 0.35 && meanVel.dx.abs() > 0.15) {
-      direction = 'side';
+    if (bearing.abs() > 0.34 && meanVel.dx.abs() > 0.05 || bearing.abs() > 0.34) {
+      direction = bearing < 0
+          ? 'left side of camera view'
+          : 'right side of camera view';
     } else if (bearing < -0.14) {
       direction = 'front-left';
     } else if (bearing > 0.14) {
       direction = 'front-right';
     } else {
-      direction = 'front';
+      direction = 'ahead';
     }
 
     final closePerStep = interaction.meanClosureRate.clamp(0.0, 1.0);
-    final normPerSec = closePerStep * 10.0; // normalized per second
-    final pxPerSec = normPerSec * frameHeightPx;
+    final normPerSec = closePerStep * 10.0; // normalized per second (image-space)
+    final pxPerSec = normPerSec * frameHeightPx; // retained solely for diagnostic eval
     final String rateCategory;
     if (normPerSec >= 0.12 || interaction.meanAreaGrowth >= 0.05) {
       rateCategory = 'rapidly';
     } else if (normPerSec >= 0.04 || interaction.meanAreaGrowth >= 0.02) {
-      rateCategory = 'at moderate speed';
+      rateCategory = 'steadily';
     } else {
       rateCategory = 'slowly';
     }
@@ -740,10 +742,13 @@ class TemporalRiskMemory {
     final duration = entity.durationSeconds;
     final conf = entity.meanConfidence.clamp(0.0, 1.0);
     final cls = entity.objectClass == 'road_vehicle' ? 'vehicle' : entity.objectClass;
+    final locationPhrase = direction.contains('side of')
+        ? '$cls approaching from the $direction'
+        : '$cls $direction closing $rateCategory';
+    final durationPhrase =
+        duration >= 0.1 ? ', tracked for ${duration.toStringAsFixed(1)} s' : '';
 
-    final summary =
-        '$levelLabel risk: $direction $cls closing $rateCategory at ${pxPerSec.toStringAsFixed(0)} px/s, '
-        'tracked for ${duration.toStringAsFixed(1)} s (conf: ${conf.toStringAsFixed(2)}).';
+    final summary = '$levelLabel risk: $locationPhrase$durationPhrase.';
 
     return StructuredTrafficExplanation(
       levelLabel: levelLabel,
